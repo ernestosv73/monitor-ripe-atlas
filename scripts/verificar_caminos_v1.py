@@ -17,6 +17,9 @@ Integra las 3 comprobaciones y las cruza en una sola salida:
   + Cruce 1 x 2: cuantos eventos del extractor corresponden a un cambio de camino real. Los cambios de AS-path reales
     sin cambio_ip_asn se separan en: con IP y ASN distintos en un salto observado (debe ser 0), solo por saltos sin
     respuesta (NULL; informativo, no es un cambio de ruta) y sin explicacion observable (debe ser 0).
+  + SALTOS SIN RESPUESTA (NULL) POR POSICION: cuantos ciclos tienen cada salto en silencio, en cuantas rachas y entre que
+    fechas; se exporta en saltos_nulos_measurement<M>_probe<P>.csv. Es un descriptor de la sonda y de la ruta para
+    comparar sondas de una misma medicion.
   + DESTINO - IP FINAL Y RTT: cuando el ultimo salto usa mas de una IP (nombre de dominio con varias IP, DNS rotativo,
     anycast), compara el RTT entre ellas (mediana/cuartiles, prueba de Kolmogorov-Smirnov y diferencia de medianas),
     mide si alternan al azar o por rachas, y dice si son equivalentes (un solo target) o distintas (la serie mezcla
@@ -459,6 +462,30 @@ def main():
         prev = cur
     ORDEN = ("AS-path y longitud", "solo AS-path (misma longitud)", "solo longitud (mismo AS-path)")
     real = Counter(clase.values())
+    idx_c = dict((t, i) for i, t in enumerate(tss))
+
+    def saltos_nulos(t):
+        """Saltos intermedios que no respondieron en el ciclo t (hasta el ultimo salto que respondio)."""
+        return [k for k in range(1, max(ciclos[t]) + 1) if k not in ciclos[t]]
+
+    def saltos_distintos(pt, t):
+        """Saltos que respondieron en ambos ciclos con IP distinta y ASN distinto (regla posicional del extractor)."""
+        d = []
+        for k in sorted(set(ciclos[pt]) & set(ciclos[t])):
+            a0, a1 = ciclos[pt][k].strip(), ciclos[t][k].strip()
+            mismo = a0 == a1 or (not asn_valido(a0) and not asn_valido(a1))
+            if ips[pt][k] != ips[t][k] and not mismo:
+                d.append(k)
+        return d
+
+    # Cambios de AS-path que NO son un cambio de ruta: ningun salto observado cambia de IP/ASN y algun salto no respondio,
+    # asi que el AS-path colapsado pierde (o recupera) un AS cuyo unico salto estuvo en silencio.
+    nulo_ts = set()
+    for t, k in clase.items():
+        if k != "solo longitud (mismo AS-path)":
+            pt = tss[idx_c[t] - 1]
+            if not saltos_distintos(pt, t) and (saltos_nulos(t) or saltos_nulos(pt)):
+                nulo_ts.add(t)
 
     # ---- COMPROBACION 1
     cats = None
@@ -494,6 +521,9 @@ def main():
     for k in ORDEN:
         W("  {0:<32}{1:>6}   ejemplos: {2}".format(k, real[k], ", ".join(ejemplos[k]) if ejemplos[k] else "-"))
     W("  {0:<32}{1:>6}".format("TOTAL ciclos con cambio de camino", sum(real.values())))
+    W("  {0:<32}{1:>6}   (no son cambios de ruta: un salto sin respuesta hace perder un AS al AS-path colapsado)".format(
+        "  de ellos, solo por salto NULL", len(nulo_ts)))
+    W("  {0:<32}{1:>6}".format("  cambios de camino reales", sum(real.values()) - len(nulo_ts)))
 
     # ---- COMPROBACION 3
     runs = []   # [longitud, ciclos, inicio]
@@ -627,20 +657,6 @@ def main():
         #   D no vacio ........... el extractor debio informarlo: debe ser 0
         #   D vacio, con NULL .... P cambio solo porque un salto no respondio: informativo, no es un cambio de ruta
         #   D vacio, sin NULL .... P cambio sin explicacion en los saltos observados: debe ser 0
-        idx_c = dict((t, i) for i, t in enumerate(tss))
-
-        def saltos_nulos(t):
-            return [k for k in range(1, max(ciclos[t]) + 1) if k not in ciclos[t]]
-
-        def saltos_distintos(pt, t):
-            d = []
-            for k in sorted(set(ciclos[pt]) & set(ciclos[t])):
-                a0, a1 = ciclos[pt][k].strip(), ciclos[t][k].strip()
-                mismo = a0 == a1 or (not asn_valido(a0) and not asn_valido(a1))
-                if ips[pt][k] != ips[t][k] and not mismo:
-                    d.append(k)
-            return d
-
         asp_sin_evento = sorted(t for t in asr if t not in A)
         asp_real, asp_nulo, asp_otro = [], [], []
         for t in asp_sin_evento:
@@ -754,6 +770,39 @@ def main():
         W("  Un ultimo salto privado (RFC1918) es la red local del probe: perdida de conectividad, no un cambio de ruta.")
         W("  Revisar si el ciclo siguiente cambia de camino (recambio de ruta con perdida durante la convergencia).")
 
+    # ---- SALTOS SIN RESPUESTA (NULL) POR POSICION
+    nulos_pos = {}
+    for i, t in enumerate(tss):
+        for k in saltos_nulos(t):
+            d = nulos_pos.setdefault(k, {"n": 0, "ep": 0, "prev": -2, "ini": t, "fin": t})
+            d["n"] += 1
+            if d["prev"] != i - 1:
+                d["ep"] += 1
+            d["prev"] = i
+            d["fin"] = t
+    for k, d in nulos_pos.items():
+        d["rango"] = sum(1 for t in tss if max(ciclos[t]) >= k)
+        c_asn = Counter(ciclos[t][k].strip() for t in tss if k in ciclos[t] and asn_valido(ciclos[t][k]))
+        d["asn"] = c_asn.most_common(1)[0][0] if c_asn else ""
+    n_ciclos_nulo = sum(1 for t in tss if saltos_nulos(t))
+    W("")
+    W("-" * 74)
+    W("SALTOS SIN RESPUESTA (NULL) POR POSICION - ciclos que llegaron al destino")
+    W("-" * 74)
+    if nulos_pos:
+        W("  Ciclos con al menos un salto intermedio sin respuesta: {0} de {1} ({2})".format(
+            n_ciclos_nulo, len(tss), pct(n_ciclos_nulo, len(tss))))
+        W("  {0:>5}{1:>8}{2:>9}{3:>8}{4:>14}  {5:<10}{6:<21}{7}".format(
+            "salto", "ciclos", "% rango", "rachas", "ciclos rango", "ASN modal", "primero", "ultimo"))
+        for k in sorted(nulos_pos):
+            d = nulos_pos[k]
+            W("  {0:>5}{1:>8}{2:>9}{3:>8}{4:>14}  {5:<10}{6:<21}{7}".format(
+                k, d["n"], pct(d["n"], d["rango"]), d["ep"], d["rango"], d["asn"] or "-", d["ini"], d["fin"]))
+        W("  (rachas = grupos de ciclos consecutivos; % rango = sobre los ciclos con al menos esa cantidad de saltos).")
+        W("  Un salto NULL no cambia la longitud si responde el ultimo salto, pero quita su ASN del AS-path colapsado.")
+    else:
+        W("  Ningun ciclo tiene saltos intermedios sin respuesta.")
+
     # ---- DESTINO: IP FINAL Y RTT
     dest_ips = analizar_ips_finales(tss, ult, rtts, a.dif_rtt_ms, a.dif_rtt_rel)
     W("")
@@ -833,8 +882,13 @@ def main():
         W("  * {0} ciclos no llegaron al destino ({1} con ultimo salto privado): son perdidas de conectividad, no cambios de".format(
             len(no_alc), sum(1 for t in no_alc if es_privada(ult[t][1]))))
         W("    camino; se excluyeron de los conteos de caminos, tramos y bloques.")
-    n_as = real["AS-path y longitud"] + real["solo AS-path (misma longitud)"]
+    n_as_tot = real["AS-path y longitud"] + real["solo AS-path (misma longitud)"]
+    n_as = n_as_tot - len(nulo_ts)      # cambios de AS-path que son un cambio de ruta (sin los debidos a saltos NULL)
     n_lo = real["solo longitud (mismo AS-path)"]
+    if nulo_ts:
+        W("  * {0} de los {1} ciclos con cambio de AS-path se deben a saltos sin respuesta (NULL), no a un cambio de ruta: el".format(
+            len(nulo_ts), n_as_tot))
+        W("    AS-path colapsado pierde un AS cuyo salto no contesto (ver SALTOS SIN RESPUESTA POR POSICION).")
     if n_as == 0 and n_lo == 0:
         W("  * Camino estable: no hay cambios de AS-path ni de longitud en el periodo.")
     elif n_as == 0:
@@ -842,7 +896,7 @@ def main():
         W("    remocion de saltos en un AS, no cambio de proveedor ni de ruta BGP). Antes de interpretarlos como cambio de")
         W("    ruta, descartar antes que sean perdidas de conectividad (ya excluidas: ver DESTINO NO ALCANZADO).")
     else:
-        W("  * Hay {0} ciclos con cambio de AS-path (cambio de ruta a nivel de AS), {1} de solo longitud.".format(n_as, n_lo))
+        W("  * Hay {0} ciclos con cambio de AS-path real (cambio de ruta a nivel de AS), {1} de solo longitud.".format(n_as, n_lo))
     if cruce is not None:
         if cruce["ip_solo_long"] and n_as == 0:
             W("  * Los {0} ciclos con cambio_ip_asn son un ARTEFACTO de la comparacion posicional: coinciden con cambios".format(
@@ -859,10 +913,6 @@ def main():
             W("  * INCONSISTENCIA: {0} cambios de AS-path reales sin cambio_ip_asn que no se explican por saltos sin respuesta;".format(
                 cruce["asp_real"] + cruce["asp_otro"]))
             W("    revisar que el archivo de eventos corresponda a este historial (ver CRUCE 1 x 2).")
-        if cruce["asp_nulo"]:
-            W("  * {0} cambios de AS-path sin cambio_ip_asn se deben a saltos sin respuesta (NULL): el AS-path colapsado pierde un".format(
-                cruce["asp_nulo"]))
-            W("    AS cuyo salto no contesto y lo recupera al ciclo siguiente; no son cambios de ruta (cada excursion cuenta 2).")
         if cruce["long_sin_real"] or cruce["real_sin_long"]:
             W("  * INCONSISTENCIA: hay diferencias entre cambio_longitud y la longitud medida del historial; revisar la regla.")
         else:
@@ -1075,6 +1125,15 @@ def main():
                           "distinto" if c["distinta"] else "equivalente"] if c else
                          ["", "", "", "referencia" if i_ == 0 and len(dest_ips["filas"]) > 1 else ""]))
     W("IP finales exportadas a: {0}  ({1} IP con muestra suficiente)".format(csvd, len(dest_ips["filas"])))
+    csvn = os.path.join(a.output_dir, "saltos_nulos{0}.csv".format(suf0))
+    with open(csvn, "w", newline="") if sys.version_info[0] >= 3 else open(csvn, "wb") as fn:
+        wn = csv.writer(fn)
+        wn.writerow(["salto", "ciclos_nulo", "ciclos_en_rango", "porcentaje", "rachas", "asn_modal", "primero", "ultimo"])
+        for k in sorted(nulos_pos):
+            d = nulos_pos[k]
+            wn.writerow([k, d["n"], d["rango"], "{0:.2f}".format(100.0 * d["n"] / d["rango"]) if d["rango"] else "",
+                         d["ep"], d["asn"], d["ini"], d["fin"]])
+    W("Saltos sin respuesta exportados a: {0}  ({1} posiciones)".format(csvn, len(nulos_pos)))
     csvl = os.path.join(a.output_dir, "diagnostico_longitudes{0}.csv".format(suf0))
     with open(csvl, "w", newline="") if sys.version_info[0] >= 3 else open(csvl, "wb") as fl:
         wl = csv.writer(fl)
