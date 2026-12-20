@@ -759,12 +759,14 @@ def main():
     W("  Ciclos sin destino: {0} de {1} ({2}); excluidos de las comprobaciones 2 y 3, de los bloques y del cruce.".format(
         len(no_alc), len(todos), pct(len(no_alc), len(todos))))
     if no_alc:
-        W("  {0:<20}{1:>5}  {2:<30}{3:<9}{4:>10}".format("ciclo (UTC)", "salt", "ultimo salto (ip)", "asn", "rtt_ms"))
+        w_ip = max([30] + [len(ult[t][1]) + 2 for t in no_alc[:40]])
+        W("  {0:<20}{1:>5}  {2:<{w}}{3:<9}{4:>10}".format("ciclo (UTC)", "salt", "ultimo salto (ip)", "asn", "rtt_ms", w=w_ip))
         for t in no_alc[:40]:
             k, ip, asn = ult[t]
             r = rtts[t].get(k)
-            W("  {0:<20}{1:>5}  {2:<30}{3:<9}{4:>10}{5}".format(
-                t, k, ip, asn or "-", "n/d" if r is None else "{0:.1f}".format(r), "  [PRIVADA]" if es_privada(ip) else ""))
+            W("  {0:<20}{1:>5}  {2:<{w}}{3:<9}{4:>10}{5}".format(
+                t, k, ip, asn or "-", "n/d" if r is None else "{0:.1f}".format(r), "  [PRIVADA]" if es_privada(ip) else "",
+                w=w_ip))
         if len(no_alc) > 40:
             W("  ... ({0} ciclos mas; todos en ciclos_excluidos_*.csv)".format(len(no_alc) - 40))
         W("  Un ultimo salto privado (RFC1918) es la red local del probe: perdida de conectividad, no un cambio de ruta.")
@@ -785,6 +787,10 @@ def main():
         c_asn = Counter(ciclos[t][k].strip() for t in tss if k in ciclos[t] and asn_valido(ciclos[t][k]))
         d["asn"] = c_asn.most_common(1)[0][0] if c_asn else ""
     n_ciclos_nulo = sum(1 for t in tss if saltos_nulos(t))
+    for k, d in nulos_pos.items():
+        d["tipo"] = "fijo" if d["rango"] and d["n"] >= 0.9 * d["rango"] else "esporadico"
+    fijos = sorted(k for k, d in nulos_pos.items() if d["tipo"] == "fijo")
+    n_ciclos_esp = sum(1 for t in tss if any(k not in fijos for k in saltos_nulos(t)))
     W("")
     W("-" * 74)
     W("SALTOS SIN RESPUESTA (NULL) POR POSICION - ciclos que llegaron al destino")
@@ -792,13 +798,19 @@ def main():
     if nulos_pos:
         W("  Ciclos con al menos un salto intermedio sin respuesta: {0} de {1} ({2})".format(
             n_ciclos_nulo, len(tss), pct(n_ciclos_nulo, len(tss))))
-        W("  {0:>5}{1:>8}{2:>9}{3:>8}{4:>14}  {5:<10}{6:<21}{7}".format(
-            "salto", "ciclos", "% rango", "rachas", "ciclos rango", "ASN modal", "primero", "ultimo"))
+        if fijos:
+            W("  Saltos que no responden casi nunca (>= 90% de sus ciclos): {0}; son una caracteristica fija de la ruta.".format(
+                ", ".join(str(k) for k in fijos)))
+            W("  Ciclos con al menos un salto sin respuesta ESPORADICO: {0} de {1} ({2})".format(
+                n_ciclos_esp, len(tss), pct(n_ciclos_esp, len(tss))))
+        W("  {0:>5}{1:>8}{2:>9}{3:>8}{4:>14}  {5:<10}{6:<12}{7:<21}{8}".format(
+            "salto", "ciclos", "% rango", "rachas", "ciclos rango", "ASN modal", "tipo", "primero", "ultimo"))
         for k in sorted(nulos_pos):
             d = nulos_pos[k]
-            W("  {0:>5}{1:>8}{2:>9}{3:>8}{4:>14}  {5:<10}{6:<21}{7}".format(
-                k, d["n"], pct(d["n"], d["rango"]), d["ep"], d["rango"], d["asn"] or "-", d["ini"], d["fin"]))
-        W("  (rachas = grupos de ciclos consecutivos; % rango = sobre los ciclos con al menos esa cantidad de saltos).")
+            W("  {0:>5}{1:>8}{2:>9}{3:>8}{4:>14}  {5:<10}{6:<12}{7:<21}{8}".format(
+                k, d["n"], pct(d["n"], d["rango"]), d["ep"], d["rango"], d["asn"] or "-", d["tipo"], d["ini"], d["fin"]))
+        W("  (rachas = grupos de ciclos consecutivos; % rango = sobre los ciclos con al menos esa cantidad de saltos;")
+        W("   tipo fijo = sin respuesta en >= 90% de esos ciclos. ASN modal cuenta solo ciclos con ASN resuelto).")
         W("  Un salto NULL no cambia la longitud si responde el ultimo salto, pero quita su ASN del AS-path colapsado.")
     else:
         W("  Ningun ciclo tiene saltos intermedios sin respuesta.")
@@ -1128,11 +1140,12 @@ def main():
     csvn = os.path.join(a.output_dir, "saltos_nulos{0}.csv".format(suf0))
     with open(csvn, "w", newline="") if sys.version_info[0] >= 3 else open(csvn, "wb") as fn:
         wn = csv.writer(fn)
-        wn.writerow(["salto", "ciclos_nulo", "ciclos_en_rango", "porcentaje", "rachas", "asn_modal", "primero", "ultimo"])
+        wn.writerow(["salto", "ciclos_nulo", "ciclos_en_rango", "porcentaje", "rachas", "asn_modal", "tipo", "primero",
+                     "ultimo"])
         for k in sorted(nulos_pos):
             d = nulos_pos[k]
             wn.writerow([k, d["n"], d["rango"], "{0:.2f}".format(100.0 * d["n"] / d["rango"]) if d["rango"] else "",
-                         d["ep"], d["asn"], d["ini"], d["fin"]])
+                         d["ep"], d["asn"], d["tipo"], d["ini"], d["fin"]])
     W("Saltos sin respuesta exportados a: {0}  ({1} posiciones)".format(csvn, len(nulos_pos)))
     csvl = os.path.join(a.output_dir, "diagnostico_longitudes{0}.csv".format(suf0))
     with open(csvl, "w", newline="") if sys.version_info[0] >= 3 else open(csvl, "wb") as fl:
