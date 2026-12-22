@@ -48,7 +48,9 @@ Solo re-analizar con archivos ya generados (no ejecuta ningun script):
 """
 from __future__ import print_function, division
 import argparse
+import calendar
 import csv
+import io
 import json
 import os
 import re
@@ -102,7 +104,10 @@ def parse_args():
     p.add_argument("--args-verificador", default="",
                    help="Argumentos extra para verificar_caminos.py, entre comillas "
                         "(ej. '--fusionar-longitudes-equivalentes --persistencia 4')")
-    p.add_argument("--con-html", action="store_true", help="Generar tambien el visor HTML de verificar_caminos.py")
+    p.add_argument("--con-html", action="store_true",
+                   help="(sin efecto: el visor HTML de cada sonda ahora se genera siempre salvo --sin-visor)")
+    p.add_argument("--sin-visor", action="store_true",
+                   help="No generar el visor HTML de la comparativa (ni el de verificar_caminos.py de cada sonda)")
     p.add_argument("--min-ciclos-ruta", type=int, default=None,
                    help="Ciclos minimos para considerar una ruta (las menores se descartan salvo la principal; "
                         "default: el valor de --persistencia)")
@@ -117,6 +122,9 @@ def parse_args():
                    help="Duracion minima (h) de una ruta alterna para contarla como evento (default %(default)s)")
     g.add_argument("--tol-eventos-h", type=float, default=2.0,
                    help="Tolerancia (h) para decir que eventos de distintas sondas son el mismo (default %(default)s)")
+    g.add_argument("--min-horas-linea", type=float, default=4.0,
+                   help="Seccion 6 y visor: no listar ventanas de menos de estas horas (siguen en ventanas_comparacion_*.csv). "
+                        "Ventanas consecutivas con las mismas sondas se unen si el hueco es <= --tol-eventos-h (default %(default)s)")
     g.add_argument("--max-pct-sin-destino", type=float, default=1.0,
                    help="%% de ciclos sin_destino fuera de eventos compartidos que marca una sonda 'con reserva' (default %(default)s)")
     g.add_argument("--max-pct-parpadeo", type=float, default=2.0,
@@ -285,7 +293,7 @@ def paso_verificar(a, pid, hist, outdir, logdir, verificador, workdir):
     ev = hist.replace("historial_traceroute_", "eventos_")
     if os.path.isfile(ev):
         cmd += ["--eventos", os.path.abspath(ev)]
-    if not a.con_html:
+    if a.sin_visor:
         cmd += ["--sin-html"]
     cmd += shlex.split(a.args_verificador)
     rc = ejecutar(cmd, os.path.join(logdir, "verificar_probe{0}.log".format(pid)), workdir)
@@ -764,6 +772,400 @@ def equivalencias_hdp(cad):
 # ----------------------------------------------------------------------------------------------------------
 # Principal
 # ----------------------------------------------------------------------------------------------------------
+# ----------------------------------------------------------------------------------------------------------
+# Visor HTML de la comparativa
+# ----------------------------------------------------------------------------------------------------------
+def segmentos_compactos(g, mascaras, tol_h, corta_h):
+    """Linea de tiempo legible: une ventanas consecutivas con las mismas sondas (hueco <= tol_h y sin ventana enmascarada
+    en el hueco) y omite las de menos de corta_h. Devuelve (ventanas, cantidad_omitida)."""
+    out = []
+    for s_, e_, on in segmentos_grupo(g, mascaras, 1.0):
+        if out and out[-1][2] == on and (s_ - out[-1][1]).total_seconds() <= tol_h * 3600 and \
+                not any(ms < s_ and me > out[-1][1] for ms, me in mascaras):
+            out[-1] = (out[-1][0], e_, on)
+        else:
+            out.append((s_, e_, on))
+    largas = [x for x in out if (x[1] - x[0]).total_seconds() >= corta_h * 3600]
+    return largas, len(out) - len(largas)
+
+
+def grupos_de_eventos(clusters, PP, dest, grupos):
+    """Un grupo por cada cambio de ruta PERSISTENTE compartido por >= 2 sondas: el tramo comun de sus rutas alternas.
+    (Ese tramo no esta en la ruta principal de ninguna, por eso no sale de grupos_por_tramo.)"""
+    out = []
+    for c in clusters:
+        if c["tipo"] != "persistente":
+            continue
+        alt = [m for m in c["miembros"] if m["tipo"] == "ruta_alterna"]
+        pids = sorted({m["pid"] for m in alt})
+        if len(pids) < 2:
+            continue
+        tr = nucleo(alt[0]["ruta"], dest)
+        for m in alt[1:]:
+            tr = tramo_comun(tr, nucleo(m["ruta"], dest))[0]
+            if not tr:
+                break
+        if not tr or any(g["tramo"] == tr and len(g["nucleo"]) >= 2 for g in grupos):
+            continue
+        miembros = {}
+        for pid in pids:
+            ms = [m for m in alt if m["pid"] == pid]
+            tot = PP[pid]["total_ciclos"]
+            miembros[pid] = {"pct_ciclos": 100.0 * sum(m["ciclos"] for m in ms) / tot if tot else 0.0,
+                             "en_principal": False, "iv": unir([(m["ini"], m["fin"]) for m in ms])}
+        comun = None
+        for pid in pids:
+            comun = miembros[pid]["iv"] if comun is None else interseccion(comun, miembros[pid]["iv"])
+        h = horas(comun or [])
+        out.append({"tramo": tuple(tr), "sondas": miembros, "horas_todas": h, "nucleo": pids, "horas_nucleo": h,
+                    "evento": c["id"], "control": list(c["no_afectadas"]),
+                    "perdidos": sorted(c["perdidos"]), "nuevos": sorted(c["nuevos"]), "ini": c["ini"], "fin": c["fin"]})
+    return out
+
+
+def epoch(d):
+    return calendar.timegm(d.timetuple())
+
+
+def filas_linea_tiempo(cols, mascaras, min_h=1.0):
+    """Filas de la linea de tiempo de los grupos: cada fila es un intervalo y, por grupo, las sondas que estan a la vez
+    sobre el tramo. Se unen los intervalos contiguos con las mismas celdas."""
+    seg = {gid: segmentos_grupo(g, mascaras, min_h) for gid, g in cols}
+    pts = []
+    for x in sorted({x for ss in seg.values() for s, e, _ in ss for x in (s, e)}):
+        if not pts or (x - pts[-1]).total_seconds() > 600:      # fusiona limites que difieren de segundos entre sondas
+            pts.append(x)
+    filas = []
+    for a_, b_ in zip(pts, pts[1:]):
+        mid = a_ + (b_ - a_) / 2
+        cel = {}
+        for gid, ss in seg.items():
+            for s, e, on in ss:
+                if s <= mid <= e:
+                    cel[gid] = list(on)
+                    break
+        if not cel:
+            continue
+        if filas and filas[-1]["c"] == cel and filas[-1]["f"] == a_:
+            filas[-1]["f"] = b_
+        else:
+            filas.append({"i": a_, "f": b_, "c": cel})
+    return [r for r in filas if (r["f"] - r["i"]).total_seconds() >= min_h * 3600]
+
+
+# CSS y puente de mensajes que se agregan al visor de cada sonda (el HTML de verificar_caminos.py) para incrustarlo:
+# sin cabecera, sin menu lateral ni ayuda; el visor de la comparativa le manda el rango a mostrar.
+EMBED_CSS = ("<style>header,aside,footer,#help{display:none!important}"
+             "main{grid-template-columns:minmax(0,1fr)!important;padding:6px!important}"
+             "body.noRtt #tlwrap,body.noRtt #legendTl{display:none!important}"
+             "body.noPaths #stage,body.noPaths #stage+.legend{display:none!important}</style>")
+EMBED_HOOK = '''
+window.addEventListener("message",function(ev){
+  var m=ev.data;if(!m||m.cmp!==1)return;
+  if(m.cmd==="range"){
+    var a=nearest(m.t0),z=nearest(m.t1);if(z<a){var q=a;a=z;z=q;}
+    S.r0=a;S.r1=z;S.sel=a;var mg=Math.max(10,Math.round((z-a)*0.3));
+    S.v0=Math.max(0,a-mg);S.v1=Math.min(N-1,z+mg);S.tab="det";changed(true,true);fitSoon();
+  }else if(m.cmd==="view"){
+    document.body.classList.toggle("noRtt",!m.rtt);document.body.classList.toggle("noPaths",!m.paths);
+    changed(true,true);fitSoon();
+  }else if(m.cmd==="all"){
+    S.v0=0;S.v1=N-1;S.r0=0;S.r1=N-1;changed(true,true);fitSoon();
+  }
+});
+'''
+
+
+def parchear_visor_sonda(html):
+    """Prepara el HTML por sonda de verificar_caminos.py para incrustarlo. Devuelve None si no tiene la estructura esperada."""
+    fin = "})();\n</script>"
+    if fin not in html or "</head>" not in html or "function nearest(" not in html:
+        return None
+    html = html.replace("</head>", EMBED_CSS + "</head>", 1)
+    k = html.rindex(fin)
+    return html[:k] + EMBED_HOOK + html[k:]
+
+
+def construir_visor(path, mid, dest, perfiles, cols, segs_g, mascaras, clusters, cal, vdir, solo_analisis):
+    """Escribe el visor HTML de la comparativa. Devuelve (ruta|None, mensaje)."""
+    docs, faltan = {}, []
+    for P in perfiles:
+        f = os.path.join(vdir, "caminos_measurement{0}_probe{1}.html".format(mid, P["pid"]))
+        if not os.path.isfile(f):
+            faltan.append(P["pid"])
+            continue
+        with io.open(f, encoding="utf-8") as fh:
+            h = parchear_visor_sonda(fh.read())
+        if h is None:
+            return None, "el HTML de verificar_caminos.py de la sonda {0} no tiene la estructura esperada".format(P["pid"])
+        docs[P["pid"]] = h
+    if faltan:
+        return None, ("faltan los visores de {0} (caminos_measurement{1}_probe<P>.html en {2}); volver a correr sin "
+                      "--solo-analisis y sin --sin-visor".format(", ".join(faltan), mid, os.path.relpath(vdir)))
+    ini = min(P["ini"] for P in perfiles)
+    fin = max(P["fin"] for P in perfiles)
+    datos = {
+        "meta": {"mid": mid, "dest": dest, "ini": epoch(ini), "fin": epoch(fin)},
+        "sondas": [{"pid": P["pid"], "principal": fmt(P["principal"]), "ciclos": P["total_ciclos"],
+                    "ini": epoch(P["ini"]), "fin": epoch(P["fin"]),
+                    "reserva": "; ".join(cal.get(P["pid"], {}).get("motivos", []))} for P in perfiles],
+        "grupos": [{"id": gid, "tramo": list(g["tramo"]), "nucleo": g["nucleo"], "sondas": sorted(g["sondas"])} for gid, g in cols],
+        "grupos_tl": [{"id": gid, "tramo": list(g["tramo"]), "nucleo": g["nucleo"],
+                       "segs": [{"i": epoch(x), "f": epoch(y), "p": list(on)} for x, y, on in segs_g[gid]],
+                       "evento": g.get("evento", ""), "control": g.get("control", []),
+                       "mask": [{"id": c["id"], "i": epoch(c["ini"]), "f": epoch(c["fin"]), "pids": c["pids"]}
+                                for c in clusters if c["tipo"] == "transitorio" and any(q in g["sondas"] for q in c["pids"])]}
+                      for gid, g in cols],
+        "eventos": [{"id": c["id"], "tipo": c["tipo"], "i": epoch(c["ini"]), "f": epoch(c["fin"]), "pids": c["pids"],
+                     "cand": sorted(c["candidato"]), "lectura": lectura_cluster(c)} for c in clusters],
+    }
+    js = json.dumps(datos, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/")
+    bloques = []
+    for pid, h in docs.items():
+        h = h.replace("</script", "<\\/script").replace("<!--", "<\\!--")
+        bloques.append('<script type="text/plain" id="doc-{0}">{1}</script>'.format(pid, h))
+    with io.open(path, "w", encoding="utf-8") as f:
+        f.write(VISOR_TEMPLATE.replace("__DATA__", js).replace("__DOCS__", "\n".join(bloques)))
+    return path, "ok"
+
+
+VISOR_TEMPLATE = r'''<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Comparativa entre sondas</title>
+<style>
+:root{
+  --bg:#f4f6f9;--panel:#ffffff;--ink:#1b2430;--mut:#667386;--line:#d8dee7;--accent:#2563eb;--sel:#f59e0b;--ev:#7c3aed;
+  --fail:#dc2626;--chip:#eef2f7;--hover:#e8eef8;--ok:#16a34a;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#11151b;--panel:#1a2029;--ink:#e6ebf2;--mut:#93a0b3;--line:#2c3542;--accent:#6ea0ff;--sel:#fbbf24;--ev:#a78bfa;
+  --fail:#f87171;--chip:#232c38;--hover:#222c3a;--ok:#34d399;}
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px}
+.mut{color:var(--mut)}
+header{padding:10px 16px;display:grid;gap:8px;border-bottom:1px solid var(--line);background:var(--panel)}
+header .l1{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline}
+header h1{font-size:16px;margin:0;font-weight:650}
+.chip{background:var(--chip);border-radius:999px;padding:2px 10px;color:var(--mut);font-size:12px}
+.chip b{color:var(--ink);font-weight:600}
+.l2{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.l2 .lab{color:var(--mut);font-size:12px;margin-right:2px}
+button.pchip{border:1px solid var(--line);background:var(--chip);color:var(--ink);border-radius:999px;padding:2px 10px;cursor:pointer;font:inherit;font-size:12px}
+button.pchip:hover{background:var(--hover)}
+button.pchip.on{border-color:var(--sel);box-shadow:0 0 0 2px rgba(245,158,11,.3)}
+button.b{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:3px 9px;cursor:pointer}
+button.b:hover{background:var(--hover)}
+#stat{margin-left:auto;color:var(--mut);font-size:12px}
+main{padding:12px 16px;display:grid;gap:12px;grid-template-columns:minmax(0,1fr) 440px;align-items:start}
+@media (max-width:1100px){main{grid-template-columns:minmax(0,1fr)}aside{position:static!important;max-height:none!important}}
+#probes{display:grid;gap:12px;grid-template-columns:repeat(var(--cols,1),minmax(0,1fr))}
+.pcard{overflow:hidden;transition:opacity .15s,box-shadow .15s}
+.pcard.dim{opacity:.32;filter:saturate(.5)}
+.pcard.hl{outline:2px solid var(--sel);box-shadow:0 0 0 5px rgba(245,158,11,.22)}
+.phead{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;padding:7px 10px;border-bottom:1px solid var(--line)}
+.phead .id{font-weight:650;font-size:14px}
+.phead .rt{word-break:break-all}
+.badge{background:var(--fail);color:#fff;border-radius:6px;padding:0 6px;font-size:11px}
+.pcard iframe{display:block;width:100%;height:1010px;border:0;background:var(--panel)}
+aside{position:sticky;top:8px;max-height:calc(100vh - 16px);overflow:auto;display:flex;flex-direction:column;gap:12px}
+aside h2{margin:0;padding:9px 10px 2px;font-size:13px;letter-spacing:.03em}
+aside .sub{padding:0 10px 6px;color:var(--mut);font-size:12px}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mut);font-weight:500;font-size:12px;position:sticky;top:0;background:var(--panel)}
+th small{display:block;font-weight:400;word-break:break-all}
+tr.click{cursor:pointer}
+tr.click:hover{background:var(--hover)}
+tr.on{background:var(--hover);box-shadow:inset 3px 0 0 var(--sel)}
+td.cell{cursor:pointer}
+td.cell:hover{background:rgba(245,158,11,.14)}
+td.cell.on{background:rgba(245,158,11,.28)}
+.pill{display:inline-block;background:var(--chip);border-radius:999px;padding:0 7px;margin:1px 2px 1px 0;font-size:11px}
+.tag{border-radius:5px;padding:0 6px;font-size:11px;color:#fff}
+.tag.t{background:var(--ev)}.tag.p{background:var(--accent)}
+.when{white-space:nowrap;font-variant-numeric:tabular-nums}
+.ev-l{margin-top:2px;color:var(--mut);font-size:12px;white-space:normal}
+.empty{color:var(--mut);padding:8px 10px}
+.gtabs{display:flex;flex-wrap:wrap;gap:6px;padding:4px 10px 8px}
+.gtab{font:inherit;color:var(--ink);background:var(--chip);border:1px solid var(--line);border-radius:8px;padding:4px 10px;cursor:pointer;text-align:left}
+.gtab small{display:block;color:var(--mut);font-size:11px}
+.gtab:hover{background:var(--hover)}.gtab.sel{border-color:var(--accent);box-shadow:0 0 0 2px rgba(37,99,235,.25)}
+#gbody .sub{padding:0 10px 6px}
+tr.mk td{font-style:italic}
+footer{padding:4px 16px 16px;color:var(--mut);font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <div class="l1">
+    <h1>Comparativa entre sondas</h1>
+    <span class="chip">Measurement <b id="hM"></b></span>
+    <span class="chip" id="hDest"></span>
+    <span class="chip" id="hRange"></span>
+    <span class="chip"><b id="hN"></b> sondas</span>
+    <span id="stat"></span>
+  </div>
+  <div class="l2"><span class="lab">Sondas (clic: resaltar una):</span><span id="hProbes"></span>
+    <label style="margin-left:8px"><input type="checkbox" id="cRtt" checked> Panel RTT</label>
+    <label><input type="checkbox" id="cPaths" checked> Panel caminos</label>
+    <button class="b" id="bClear" title="Quitar el resalte y volver al rango completo (Esc)">Quitar resalte</button>
+    <span class="lab" style="margin-left:10px">Columnas</span><button class="b" id="bCols">1</button></div>
+</header>
+<main>
+  <section id="probes"></section>
+  <aside>
+    <section class="card">
+      <h2>LÍNEA DE TIEMPO DE LOS GRUPOS</h2>
+      <div class="sub">Clic en G1, G2… para ver las líneas de ese grupo; clic en una línea: resalta sus sondas. Los gráficos de RTT y de caminos de esas sondas pasan a ese rango; las demás se atenúan.</div>
+      <div id="tl"></div>
+    </section>
+    <section class="card">
+      <h2>EVENTOS COMPARTIDOS</h2>
+      <div class="sub">Ventanas enmascaradas (transitorias) y cambios persistentes de ruta. Clic: resalta las sondas afectadas.</div>
+      <div id="ev"></div>
+    </section>
+  </aside>
+</main>
+<footer>Horas en UTC · Cada panel es el visor de caminos de verificar_caminos.py de esa sonda (RTT al destino y gráfico de caminos del rango) · Comparativa a nivel de AS-path: no mide degradación.</footer>
+
+__DOCS__
+
+<script>
+(function(){
+"use strict";
+var D=__DATA__;
+function $(s){return document.querySelector(s);}
+function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c];});}
+function fmtT(t){return new Date(t*1000).toISOString().slice(0,16).replace("T"," ");}
+function hrs(a,b){var h=(b-a)/3600;return (h>=100?h.toFixed(0):h.toFixed(1))+" h";}
+function asn(t){return t.map(function(x){return "AS"+x;}).join(" › ");}
+var END_S="<"+"/script", CMT="<"+"!--";
+var frames={},ready={},pend={},cards={};
+
+// ----- cabecera
+$("#hM").textContent=D.meta.mid;
+$("#hDest").innerHTML="Destino: <b>"+(D.meta.dest?"AS"+esc(D.meta.dest):"?")+"</b>";
+$("#hRange").innerHTML="Rango: <b>"+fmtT(D.meta.ini)+"</b> → <b>"+fmtT(D.meta.fin)+"</b>";
+$("#hN").textContent=D.sondas.length;
+D.sondas.forEach(function(p){
+  var b=document.createElement("button");b.className="pchip";b.textContent=p.pid;b.setAttribute("data-p",p.pid);
+  b.onclick=function(){apply([p.pid],D.meta.ini,D.meta.fin,"Sonda "+p.pid,null);};
+  $("#hProbes").appendChild(b);
+});
+
+// ----- tarjetas por sonda (cada una incrusta el visor de verificar_caminos.py de esa sonda)
+D.sondas.forEach(function(p){
+  var c=document.createElement("section");c.className="card pcard";c.id="card-"+p.pid;
+  c.innerHTML="<div class='phead'><span class='id'>Sonda "+esc(p.pid)+"</span><span class='mut'>"+p.ciclos+" ciclos</span>"+
+    "<span class='mut rt'>ruta principal: "+esc(p.principal)+"</span>"+(p.reserva?"<span class='badge' title='"+esc(p.reserva)+"'>con reserva</span>":"")+"</div>";
+  var f=document.createElement("iframe");f.title="Sonda "+p.pid;
+  var raw=document.getElementById("doc-"+p.pid).textContent.replace(/<\\\/script/gi,END_S).replace(/<\\!--/g,CMT);
+  f.onload=function(){ready[p.pid]=true;(pend[p.pid]||[]).forEach(function(m){f.contentWindow.postMessage(m,"*");});pend[p.pid]=[];};
+  f.src=URL.createObjectURL(new Blob([raw],{type:"text/html"}));
+  c.appendChild(f);$("#probes").appendChild(c);
+  cards[p.pid]=c;frames[p.pid]=f;pend[p.pid]=[];
+});
+function iframeH(){var r=$("#cRtt").checked,q=$("#cPaths").checked;return (r&&q)?1010:(r?480:(q?700:200))+"px";}
+function setView(){
+  if(!$("#cRtt").checked&&!$("#cPaths").checked)this.checked=true;
+  var r=$("#cRtt").checked,q=$("#cPaths").checked;
+  D.sondas.forEach(function(p){frames[p.pid].style.height=iframeH();post(p.pid,{cmp:1,cmd:"view",rtt:r,paths:q});});
+}
+$("#cRtt").onchange=setView;$("#cPaths").onchange=setView;
+function post(pid,m){if(ready[pid])frames[pid].contentWindow.postMessage(m,"*");else pend[pid].push(m);}
+
+// ----- resalte
+var cur=null;
+function setOn(sel,key){
+  Array.prototype.forEach.call(document.querySelectorAll(".on"),function(e){e.classList.remove("on");});
+  if(key){Array.prototype.forEach.call(document.querySelectorAll(sel),function(e){e.classList.add("on");});}
+}
+function apply(pids,t0,t1,label,onSel){
+  var set={};pids.forEach(function(p){set[p]=1;});
+  D.sondas.forEach(function(p){cards[p.pid].classList.toggle("hl",!!set[p.pid]);cards[p.pid].classList.toggle("dim",!set[p.pid]);});
+  pids.forEach(function(p){post(p,{cmp:1,cmd:"range",t0:t0,t1:t1});});
+  Array.prototype.forEach.call(document.querySelectorAll(".on"),function(e){e.classList.remove("on");});
+  if(onSel){onSel.forEach(function(e){e.classList.add("on");});}
+  Array.prototype.forEach.call(document.querySelectorAll("button.pchip"),function(b){b.classList.toggle("on",!!set[b.getAttribute("data-p")]&&pids.length===1);});
+  $("#stat").textContent=label+" · "+fmtT(t0)+" → "+fmtT(t1)+" · "+pids.join(", ");
+  cur=pids;
+  var first=cards[pids[0]];
+  if(first){var r=first.getBoundingClientRect();if(r.top<0||r.top>innerHeight*0.6)first.scrollIntoView({behavior:"smooth",block:"start"});}
+}
+function clearAll(){
+  D.sondas.forEach(function(p){cards[p.pid].classList.remove("hl","dim");post(p.pid,{cmp:1,cmd:"all"});});
+  Array.prototype.forEach.call(document.querySelectorAll(".on"),function(e){e.classList.remove("on");});
+  $("#stat").textContent="";cur=null;
+}
+$("#bClear").onclick=clearAll;
+document.addEventListener("keydown",function(ev){if(ev.key==="Escape")clearAll();});
+var cols=1;$("#bCols").onclick=function(){cols=cols===1?2:1;this.textContent=cols;$("#probes").style.setProperty("--cols",cols);};
+
+// ----- linea de tiempo de los grupos: una pestaña por grupo, mismas lineas que la salida por CLI
+(function(){
+  var el=$("#tl");
+  if(!D.grupos_tl.length){el.innerHTML="<div class='empty'>Sin grupos con núcleo de 2 o más sondas.</div>";return;}
+  var tabs="<div class='gtabs'>"+D.grupos_tl.map(function(g,k){
+    return "<button class='gtab' data-k='"+k+"'><b>"+g.id+"</b><small>tramo "+esc(g.tramo.join(" › "))+"</small></button>";}).join("")+"</div>";
+  el.innerHTML=tabs+"<div id='gbody'></div>";
+  function show(k){
+    var g=D.grupos_tl[k];
+    Array.prototype.forEach.call(el.querySelectorAll(".gtab"),function(b){b.classList.toggle("sel",+b.getAttribute("data-k")===k);});
+    var h="<div class='sub'>"+g.id+" (tramo "+esc(g.tramo.join(" › "))+") · "+(g.evento?"cambio persistente "+esc(g.evento)+": ":"núcleo: ")+g.nucleo.join(", ")+
+      (g.control&&g.control.length?"<br>control (siguen por el tramo anterior): "+g.control.join(", "):"")+"</div><table><tbody>";
+    if(!g.segs.length)h+="<tr><td class='empty'>sin ventanas de ≥ 1 h con dos o más sondas</td></tr>";
+    g.segs.forEach(function(r,j){
+      h+="<tr class='click' data-j='"+j+"'><td class='when'>"+fmtT(r.i)+" → "+fmtT(r.f)+"<br><span class='mut'>"+hrs(r.i,r.f)+"</span></td><td>"+
+         r.p.map(function(p){return "<span class='pill'>"+esc(p)+"</span>";}).join("")+"</td></tr>";
+    });
+    g.mask.forEach(function(m,j){
+      h+="<tr class='click mk' data-m='"+j+"'><td colspan='2' class='mut'>(enmascarada: "+esc(m.id)+" "+fmtT(m.i)+" → "+fmtT(m.f)+")</td></tr>";
+    });
+    h+="</tbody></table>";
+    $("#gbody").innerHTML=h;
+    Array.prototype.forEach.call($("#gbody").querySelectorAll("tr[data-j]"),function(tr){
+      var r=g.segs[+tr.getAttribute("data-j")];
+      tr.onclick=function(){apply(r.p.slice().sort(),r.i,r.f,g.id,[tr]);};
+    });
+    Array.prototype.forEach.call($("#gbody").querySelectorAll("tr[data-m]"),function(tr){
+      var m=g.mask[+tr.getAttribute("data-m")];
+      tr.onclick=function(){apply(m.pids.slice().sort(),m.i,m.f,m.id+" (enmascarada)",[tr]);};
+    });
+  }
+  Array.prototype.forEach.call(el.querySelectorAll(".gtab"),function(b){b.onclick=function(){show(+b.getAttribute("data-k"));};});
+  show(0);
+})();
+
+// ----- eventos compartidos
+(function(){
+  var el=$("#ev");
+  if(!D.eventos.length){el.innerHTML="<div class='empty'>Ninguno.</div>";return;}
+  var h="<table><tbody>";
+  D.eventos.forEach(function(e,k){
+    h+="<tr class='click' data-e='"+k+"'><td><b>"+esc(e.id)+"</b> <span class='tag "+(e.tipo==="persistente"?"p":"t")+"'>"+e.tipo+"</span> "+
+       (e.cand.length?"<span class='mut'>"+esc(e.cand.map(function(x){return "AS"+x;}).join(", "))+"</span>":"")+
+       "<div class='when'>"+fmtT(e.i)+" → "+fmtT(e.f)+" · "+hrs(e.i,e.f)+"</div>"+
+       "<div>"+e.pids.map(function(p){return "<span class='pill'>"+esc(p)+"</span>";}).join("")+"</div>"+
+       "<div class='ev-l'>"+esc(e.lectura)+"</div></td></tr>";
+  });
+  el.innerHTML=h+"</tbody></table>";
+  Array.prototype.forEach.call(el.querySelectorAll("tr[data-e]"),function(tr){
+    var e=D.eventos[+tr.getAttribute("data-e")];
+    tr.onclick=function(){apply(e.pids.slice().sort(),e.i,e.f,e.id,[tr]);};
+  });
+})();
+})();
+</script>
+</body>
+</html>
+'''
+
+
 def main():
     a = parse_args()
     if a.measurement_id is None:
@@ -994,26 +1396,44 @@ def main():
     cal = {P["pid"]: calidad_sonda(P, excl.get(P["pid"], {}), mascaras, P["cad"], a) for P in perfiles}
 
     # 6. Linea de tiempo y ventanas
+    grupos_ev = grupos_de_eventos(clusters, PP, dest, grupos)
     W()
     W("6. LINEA DE TIEMPO DE LOS GRUPOS (que sondas estan a la vez sobre el tramo; sin las ventanas de eventos compartidos)")
     W("-" * 78)
-    ventanas = []
-    nuc = [g for g in grupos if len(g["nucleo"]) >= 2]
+    W("   Se unen ventanas contiguas con las mismas sondas y se omiten las de < {0:g} h (detalle completo en ventanas_comparacion_*.csv).".format(a.min_horas_linea))
+    ventanas, ventanas_c, cols, segs_g = [], [], [], {}
     for k, g in enumerate(grupos, 1):
-        if len(g["nucleo"]) < 2:
-            continue
-        segs = segmentos_grupo(g, mascaras, 1.0)
-        W("  G{0} (tramo {1}):".format(k, fmt(g["tramo"])))
+        if len(g["nucleo"]) >= 2:
+            cols.append(("G{0}".format(k), g))
+    for j, g in enumerate(grupos_ev, len(grupos) + 1):
+        cols.append(("G{0}".format(j), g))
+    nuc = [g for g in grupos if len(g["nucleo"]) >= 2]
+    for gid, g in cols:
+        segs, omit = segmentos_compactos(g, mascaras, a.tol_eventos_h, a.min_horas_linea)
+        segs_g[gid] = segs
+        if g.get("evento"):
+            W("  {0} (tramo {1}) [cambio de ruta PERSISTENTE {2}; sondas que lo siguen: {3}]:".format(
+                gid, fmt(g["tramo"]), g["evento"], ", ".join(g["nucleo"])))
+            W("      dejan de usar: {0} | control (siguen por el tramo anterior): {1}".format(
+                ", ".join("AS" + x for x in g["perdidos"]) or "-", ", ".join(g["control"]) or "ninguna"))
+        else:
+            W("  {0} (tramo {1}):".format(gid, fmt(g["tramo"])))
         if not segs:
-            W("      sin ventanas de >= 1 h con dos o mas sondas")
-        for s, e, on in segs:
-            W("      {0} -> {1} ({2:.0f} h): {3}".format(hhmm(s), hhmm(e), (e - s).total_seconds() / 3600.0, ", ".join(on)))
-            ventanas.append({"grupo": "G{0}".format(k), "tramo": fmt(g["tramo"]), "ini": s, "fin": e,
-                             "horas": (e - s).total_seconds() / 3600.0, "sondas": list(on)})
-        for c in clusters:
-            if c["tipo"] == "transitorio" and any(p in g["sondas"] for p in c["pids"]):
-                W("      (enmascarada: {0} {1} -> {2})".format(c["id"], hhmm(c["ini"]), hhmm(c["fin"])))
-    if not nuc:
+            W("      sin ventanas de >= {0:g} h con dos o mas sondas".format(a.min_horas_linea))
+        for s_, e_, on in segs:
+            W("      {0} -> {1} ({2:.0f} h): {3}".format(hhmm(s_), hhmm(e_), (e_ - s_).total_seconds() / 3600.0, ", ".join(on)))
+            ventanas_c.append({"grupo": gid, "tramo": fmt(g["tramo"]), "ini": s_, "fin": e_,
+                               "horas": (e_ - s_).total_seconds() / 3600.0, "sondas": list(on)})
+        for s_, e_, on in segmentos_grupo(g, mascaras, 1.0):
+            ventanas.append({"grupo": gid, "tramo": fmt(g["tramo"]), "ini": s_, "fin": e_,
+                             "horas": (e_ - s_).total_seconds() / 3600.0, "sondas": list(on)})
+        if omit:
+            W("      ({0} ventana(s) corta(s) omitida(s))".format(omit))
+        if not g.get("evento"):
+            for c in clusters:
+                if c["tipo"] == "transitorio" and any(p in g["sondas"] for p in c["pids"]):
+                    W("      (enmascarada: {0} {1} -> {2})".format(c["id"], hhmm(c["ini"]), hhmm(c["fin"])))
+    if not cols:
         W("  Sin grupos con nucleo de 2 o mas sondas.")
 
     # 7. Recomendacion final
@@ -1035,7 +1455,7 @@ def main():
             ok = p["a"] not in reserva and p["b"] not in reserva
             cand_pares.append((0 if ok else 1, -len(p["rec"]["tramo"]), -p["rec"]["horas_cooc"], p))
         cand_pares.sort(key=lambda z: z[:3])
-        mejores = sorted([v for v in ventanas if v["grupo"] == "G{0}".format(k0)],
+        mejores = sorted([v for v in ventanas_c if v["grupo"] == "G{0}".format(k0)],
                          key=lambda v: -(len(v["sondas"]) * (len(v["sondas"]) - 1) / 2.0) * v["horas"])[:3]
         top = [z for z in cand_pares if z[0] == 0][:2]
         resumen.append("RESUMEN: comparar " + " y ".join("{0}-{1} (tramo {2})".format(z[3]["a"], z[3]["b"], fmt(z[3]["rec"]["tramo"])) for z in top)
@@ -1050,6 +1470,56 @@ def main():
             resumen.append("         sondas con reserva: " + ", ".join(en_res))
     else:
         resumen.append("RESUMEN: ninguna sonda comparte un tramo en su ruta principal con otra: no hay comparativa valida")
+    # candidatas para HDP-HMM
+    hdp = []
+    for gid, g in cols:
+        if g.get("evento"):
+            c_ = next(c for c in clusters if c["id"] == g["evento"])
+            hdp.append({"clave": 0, "orden": -c_["dur_h"], "tipo": "evento", "id": g["evento"], "grupo": gid,
+                        "sondas": g["nucleo"], "tramo": fmt(g["tramo"]), "ini": g["ini"], "fin": g["fin"],
+                        "horas": c_["dur_h"], "control": g["control"], "perdidos": g["perdidos"], "nuevos": g["nuevos"]})
+    vistos = {}
+    for gid, g in cols:
+        if g.get("evento"):
+            continue
+        w_ = sorted([v for v in ventanas_c if v["grupo"] == gid], key=lambda v: -(len(v["sondas"]) * (len(v["sondas"]) - 1) / 2.0) * v["horas"])
+        if not w_:
+            continue
+        key = tuple(g["nucleo"])
+        if key in vistos and len(vistos[key]["tramo"].split(">")) >= len(g["tramo"]):
+            vistos[key]["otros"].append(gid)
+            continue
+        item = {"clave": 1, "orden": (-len(g["nucleo"]), -w_[0]["horas"]), "tipo": "grupo", "id": gid, "grupo": gid,
+                "sondas": w_[0]["sondas"], "nucleo": g["nucleo"], "tramo": fmt(g["tramo"]), "ini": w_[0]["ini"], "fin": w_[0]["fin"],
+                "horas": w_[0]["horas"], "otros": vistos[key]["otros"] if key in vistos else []}
+        if key in vistos:
+            item["otros"] = vistos[key]["otros"] + [vistos[key]["grupo"]]
+            hdp.remove(vistos[key])
+        vistos[key] = item
+        hdp.append(item)
+    hdp.sort(key=lambda x: (x["clave"], x["orden"]))
+    if hdp:
+        W("  CANDIDATAS PARA HDP-HMM (en orden de prioridad; mismos flags en todas, periodo completo; recortar despues a la ventana)")
+        for i, x in enumerate(hdp, 1):
+            resv = [p for p in x["sondas"] if p in reserva]
+            sond = ", ".join(p + (" (con reserva)" if p in reserva else "") for p in x["sondas"])
+            if x["tipo"] == "evento":
+                W("   {0}) [{1} cambio de ruta persistente, {2}] sondas: {3}".format(i, x["id"], x["grupo"], sond))
+                W("      tramo comun nuevo: {0} | desde {1} hasta el final de los datos ({2:.0f} h)".format(x["tramo"], hhmm(x["ini"]), x["horas"]))
+                W("      dejan de usar: {0} | control (siguen por el tramo anterior): {1}".format(
+                    ", ".join("AS" + y for y in x["perdidos"]) or "-", ", ".join(x["control"]) or "ninguna"))
+                W("      verificar: los puntos de cambio de las sondas deben caer cerca de {0}; el control no deberia cambiar.".format(hhmm(x["ini"])))
+            else:
+                W("   {0}) [{1}] sondas: {2}".format(i, x["id"], sond))
+                W("      tramo {0} en la ruta principal{1} | ventana de mayor cobertura: {2} -> {3} ({4:.0f} h, con {5})".format(
+                    x["tramo"], " (tambien " + ", ".join(sorted(x["otros"])) + ")" if x["otros"] else "",
+                    hhmm(x["ini"]), hhmm(x["fin"]), x["horas"], ", ".join(x["sondas"])))
+            if resv:
+                W("      aviso: {0} con reserva de calidad; usarla como contraste.".format(", ".join(resv)))
+        rec["hdp_candidatas"] = [{"tipo": x["tipo"], "id": x["id"], "sondas": x["sondas"], "tramo": x["tramo"],
+                                  "ini": hhmm(x["ini"]), "fin": hhmm(x["fin"]), "horas": round(x["horas"], 1),
+                                  "control": x.get("control", [])} for x in hdp]
+        W()
     for l_ in resumen:
         W("  " + l_)
     W()
@@ -1109,12 +1579,21 @@ def main():
     W("  G. ALCANCE")
     W("     Esta etapa solo compara AS-path: no mide RTT ni degradacion (eso se hace despues con el HDP-HMM) y no")
     W("     distingue por punto de entrada ni por router. Un AS compartido no implica un elemento fisico compartido.")
+    visor = None
+    if not a.sin_visor:
+        visor, msg_v = construir_visor(os.path.join(salida, "visor_comparativa_measurement{0}.html".format(a.measurement_id)),
+                                       a.measurement_id, dest, perfiles, cols, segs_g, mascaras, clusters, cal, vdir, a.solo_analisis)
+        if not visor:
+            W()
+            W("AVISO: no se genero el visor HTML: " + msg_v)
     guardar(out, salida, a.measurement_id)
     with open(os.path.join(salida, "recomendacion_measurement{0}.txt".format(a.measurement_id)), "w") as f:
         f.write("\n".join(out[i_rec:]) + "\n")
-    exportar(salida, a.measurement_id, perfiles, pares, grupos, mat, dest, clusters, sueltos, ventanas, cal, rec)
+    exportar(salida, a.measurement_id, perfiles, pares, grupos + grupos_ev, mat, dest, clusters, sueltos, ventanas, cal, rec)
     W()
     W("Resultados en: {0} (la seccion 7 tambien en recomendacion_measurement{1}.txt)".format(salida, a.measurement_id))
+    if visor:
+        W("Visor HTML de la comparativa: {0}  (abrir en el navegador; no necesita conexion)".format(visor))
     return 0
 
 
