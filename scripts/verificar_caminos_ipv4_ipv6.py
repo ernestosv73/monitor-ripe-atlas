@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-verificar_caminos.py - Verificacion unica de los cambios de camino de una sonda.
+verificar_caminos.py (IPv4 + IPv6) - Verificacion unica de los cambios de camino de una sonda.
 
 Integra las 3 comprobaciones y las cruza en una sola salida:
   1. Eventos del extractor (eventos_*.csv): ciclos con cambio_longitud / cambio_ip_asn y su solapamiento.
@@ -14,7 +14,12 @@ Integra las 3 comprobaciones y las cruza en una sola salida:
     parpadeo (tramo de 1 ciclo) o transitorio (tramo de 2 a P-1 ciclos; llegaron al destino por otra ruta pasajera).
     Se informa el tramo y el bloque de cada ciclo; los parpadeos/transitorios dentro de un bloque son los de la
     columna 'fuera' de bloques_longitud_*.csv.
-  + Cruce 1 x 2: cuantos eventos del extractor corresponden a un cambio de camino real.
+  + Cruce 1 x 2: cuantos eventos del extractor corresponden a un cambio de camino real. Los cambios de AS-path reales
+    sin cambio_ip_asn se separan en: con IP y ASN distintos en un salto observado (debe ser 0), solo por saltos sin
+    respuesta (NULL; informativo, no es un cambio de ruta) y sin explicacion observable (debe ser 0).
+  + SALTOS SIN RESPUESTA (NULL) POR POSICION: cuantos ciclos tienen cada salto en silencio, en cuantas rachas y entre que
+    fechas; se exporta en saltos_nulos_measurement<M>_probe<P>.csv. Es un descriptor de la sonda y de la ruta para
+    comparar sondas de una misma medicion.
   + DESTINO - IP FINAL Y RTT: cuando el ultimo salto usa mas de una IP (nombre de dominio con varias IP, DNS rotativo,
     anycast), compara el RTT entre ellas (mediana/cuartiles, prueba de Kolmogorov-Smirnov y diferencia de medianas),
     mide si alternan al azar o por rachas, y dice si son equivalentes (un solo target) o distintas (la serie mezcla
@@ -31,6 +36,9 @@ Integra las 3 comprobaciones y las cruza en una sola salida:
   + LECTURA: conclusiones automaticas.
   Nota: los prefijos IPv6 de documentacion (2001:db8::/32, 3fff::/20) se tratan como IP publicas, para poder analizar
   historiales sinteticos; el resto de las IP privadas/reservadas siguen siendo "privadas" (red local de la sonda).
+  IPv4 + IPv6: el script no depende de la familia de direcciones. Como "red local de la sonda / del ISP" (no destino)
+  se consideran RFC1918, ULA, loopback, link-local y, en IPv4, CGNAT (100.64.0.0/10, RFC 6598): ipaddress no la marca
+  como privada, y un ultimo salto CGNAT frecuente se contaba como destino alcanzado.
 
 Uso:
   python3 verificar_caminos.py --historial historial_traceroute_measurement<M>_probe<P>.csv \
@@ -99,8 +107,14 @@ def leer_historial(path):
 REDES_DOCUMENTACION_V6 = tuple(ipaddress.ip_network(u"%s" % n) for n in ("2001:db8::/32", "3fff::/20"))
 
 
+# Espacio de direcciones compartido (CGNAT, RFC 6598): red del ISP / del probe, nunca el destino. ipaddress lo marca
+# como NO privado (is_private=False), por eso se comprueba aparte (red explicita: funciona tambien con el backport de
+# Python 2.7, sin depender de is_global).
+RED_CGNAT_V4 = ipaddress.ip_network(u"100.64.0.0/10")
+
+
 def es_privada(ip):
-    """IP privada / loopback / link-local: pertenece a la red local del probe, no al destino.
+    """IP privada / loopback / link-local / CGNAT (IPv4): pertenece a la red local del probe o de su ISP, no al destino.
     Los prefijos IPv6 de documentacion (2001:db8::/32, 3fff::/20) se consideran publicos (datos sinteticos)."""
     try:
         o = ipaddress.ip_address(ip)
@@ -108,6 +122,8 @@ def es_privada(ip):
         return False
     if o.version == 6 and any(o in n for n in REDES_DOCUMENTACION_V6):
         return False
+    if o.version == 4 and o in RED_CGNAT_V4:
+        return True
     return o.is_private or o.is_loopback or o.is_link_local
 
 
@@ -457,6 +473,30 @@ def main():
         prev = cur
     ORDEN = ("AS-path y longitud", "solo AS-path (misma longitud)", "solo longitud (mismo AS-path)")
     real = Counter(clase.values())
+    idx_c = dict((t, i) for i, t in enumerate(tss))
+
+    def saltos_nulos(t):
+        """Saltos intermedios que no respondieron en el ciclo t (hasta el ultimo salto que respondio)."""
+        return [k for k in range(1, max(ciclos[t]) + 1) if k not in ciclos[t]]
+
+    def saltos_distintos(pt, t):
+        """Saltos que respondieron en ambos ciclos con IP distinta y ASN distinto (regla posicional del extractor)."""
+        d = []
+        for k in sorted(set(ciclos[pt]) & set(ciclos[t])):
+            a0, a1 = ciclos[pt][k].strip(), ciclos[t][k].strip()
+            mismo = a0 == a1 or (not asn_valido(a0) and not asn_valido(a1))
+            if ips[pt][k] != ips[t][k] and not mismo:
+                d.append(k)
+        return d
+
+    # Cambios de AS-path que NO son un cambio de ruta: ningun salto observado cambia de IP/ASN y algun salto no respondio,
+    # asi que el AS-path colapsado pierde (o recupera) un AS cuyo unico salto estuvo en silencio.
+    nulo_ts = set()
+    for t, k in clase.items():
+        if k != "solo longitud (mismo AS-path)":
+            pt = tss[idx_c[t] - 1]
+            if not saltos_distintos(pt, t) and (saltos_nulos(t) or saltos_nulos(pt)):
+                nulo_ts.add(t)
 
     # ---- COMPROBACION 1
     cats = None
@@ -492,6 +532,9 @@ def main():
     for k in ORDEN:
         W("  {0:<32}{1:>6}   ejemplos: {2}".format(k, real[k], ", ".join(ejemplos[k]) if ejemplos[k] else "-"))
     W("  {0:<32}{1:>6}".format("TOTAL ciclos con cambio de camino", sum(real.values())))
+    W("  {0:<32}{1:>6}   (no son cambios de ruta: un salto sin respuesta hace perder un AS al AS-path colapsado)".format(
+        "  de ellos, solo por salto NULL", len(nulo_ts)))
+    W("  {0:<32}{1:>6}".format("  cambios de camino reales", sum(real.values()) - len(nulo_ts)))
 
     # ---- COMPROBACION 3
     runs = []   # [longitud, ciclos, inicio]
@@ -618,9 +661,30 @@ def main():
         ip_solo_long = [t for t in A if clase.get(t) == "solo longitud (mismo AS-path)"]
         long_sin_real = [t for t in Lc if t in en_hist and t not in reales_ts]
         real_sin_long = [t for t in reales_ts if t not in Lc and clase[t] != "solo AS-path (misma longitud)"]
+        # Cambios de AS-path reales sin cambio_ip_asn. La regla posicional del extractor solo compara los saltos que
+        # respondieron en los DOS ciclos; un salto sin respuesta (NULL) no se compara, pero hace que el AS-path colapsado
+        # pierda (o recupere) un AS sin que cambie ninguna ruta. Se separan tres casos (D = saltos respondidos en ambos
+        # ciclos cuya IP cambia y cuyo ASN no es el mismo):
+        #   D no vacio ........... el extractor debio informarlo: debe ser 0
+        #   D vacio, con NULL .... P cambio solo porque un salto no respondio: informativo, no es un cambio de ruta
+        #   D vacio, sin NULL .... P cambio sin explicacion en los saltos observados: debe ser 0
+        asp_sin_evento = sorted(t for t in asr if t not in A)
+        asp_real, asp_nulo, asp_otro = [], [], []
+        for t in asp_sin_evento:
+            i = idx_c.get(t, 0)
+            if i == 0:
+                continue
+            pt = tss[i - 1]
+            if saltos_distintos(pt, t):
+                asp_real.append((t, pt))
+            elif saltos_nulos(t) or saltos_nulos(pt):
+                asp_nulo.append((t, pt))
+            else:
+                asp_otro.append((t, pt))
         cruce = dict(ip_sin_camino=len(ip_sin_camino), ip_con_aspath=len(ip_con_aspath),
                      ip_solo_long=len(ip_solo_long), long_sin_real=len(long_sin_real),
-                     real_sin_long=len(real_sin_long))
+                     real_sin_long=len(real_sin_long),
+                     asp_real=len(asp_real), asp_nulo=len(asp_nulo), asp_otro=len(asp_otro))
         W("  Ciclos con cambio_ip_asn ........................... {0}".format(len(A)))
         W("    - coinciden con cambio de AS-path real ........... {0}".format(len(ip_con_aspath)))
         W("    - coinciden con cambio solo de longitud .......... {0}   (desplazamiento posicional)".format(len(ip_solo_long)))
@@ -628,8 +692,18 @@ def main():
         W("    - fuera del historial (timestamp no encontrado) .. {0}".format(len(fuera)))
         W("  Ciclos con cambio_longitud sin cambio real ......... {0}   (debe ser 0)".format(len(long_sin_real)))
         W("  Cambios de longitud reales sin evento cambio_longitud: {0}   (debe ser 0)".format(len(real_sin_long)))
-        W("  Cambios de AS-path reales SIN cambio_ip_asn ........ {0}   (debe ser 0: un cambio real de ASN lo detecta la regla posicional)".format(
-            len([t for t in asr if t not in A])))
+        W("  Cambios de AS-path reales SIN cambio_ip_asn ........ {0}".format(len(asp_sin_evento)))
+        W("    - con IP y ASN distintos en un salto observado ... {0}   (debe ser 0: lo detecta la regla posicional)".format(
+            len(asp_real)))
+        W("    - solo por salto(s) sin respuesta (NULL) ......... {0}   (informativo: el AS-path pierde un AS que no contesto; no es un cambio de ruta)".format(
+            len(asp_nulo)))
+        W("    - sin salto NULL ni cambio observable de IP/ASN .. {0}   (debe ser 0)".format(len(asp_otro)))
+        for titulo, lista in (("con IP y ASN distintos", asp_real), ("solo por saltos NULL", asp_nulo),
+                              ("sin explicacion observable", asp_otro)):
+            if lista:
+                W("      ejemplos ({0}; ciclo: saltos sin respuesta antes -> ahora):".format(titulo))
+                for t, pt in lista[:3]:
+                    W("        {0}: {1} -> {2}".format(t, saltos_nulos(pt) or "-", saltos_nulos(t) or "-"))
     else:
         W("  (omitido: requiere archivo de eventos)")
 
@@ -696,16 +770,61 @@ def main():
     W("  Ciclos sin destino: {0} de {1} ({2}); excluidos de las comprobaciones 2 y 3, de los bloques y del cruce.".format(
         len(no_alc), len(todos), pct(len(no_alc), len(todos))))
     if no_alc:
-        W("  {0:<20}{1:>5}  {2:<30}{3:<9}{4:>10}".format("ciclo (UTC)", "salt", "ultimo salto (ip)", "asn", "rtt_ms"))
+        w_ip = max([30] + [len(ult[t][1]) + 2 for t in no_alc[:40]])
+        W("  {0:<20}{1:>5}  {2:<{w}}{3:<9}{4:>10}".format("ciclo (UTC)", "salt", "ultimo salto (ip)", "asn", "rtt_ms", w=w_ip))
         for t in no_alc[:40]:
             k, ip, asn = ult[t]
             r = rtts[t].get(k)
-            W("  {0:<20}{1:>5}  {2:<30}{3:<9}{4:>10}{5}".format(
-                t, k, ip, asn or "-", "n/d" if r is None else "{0:.1f}".format(r), "  [PRIVADA]" if es_privada(ip) else ""))
+            W("  {0:<20}{1:>5}  {2:<{w}}{3:<9}{4:>10}{5}".format(
+                t, k, ip, asn or "-", "n/d" if r is None else "{0:.1f}".format(r), "  [PRIVADA]" if es_privada(ip) else "",
+                w=w_ip))
         if len(no_alc) > 40:
             W("  ... ({0} ciclos mas; todos en ciclos_excluidos_*.csv)".format(len(no_alc) - 40))
-        W("  Un ultimo salto privado (RFC1918) es la red local del probe: perdida de conectividad, no un cambio de ruta.")
+        W("  Un ultimo salto privado (RFC1918 / CGNAT) es la red local del probe o de su ISP: perdida de conectividad, no un cambio de ruta.")
         W("  Revisar si el ciclo siguiente cambia de camino (recambio de ruta con perdida durante la convergencia).")
+
+    # ---- SALTOS SIN RESPUESTA (NULL) POR POSICION
+    nulos_pos = {}
+    for i, t in enumerate(tss):
+        for k in saltos_nulos(t):
+            d = nulos_pos.setdefault(k, {"n": 0, "ep": 0, "prev": -2, "ini": t, "fin": t})
+            d["n"] += 1
+            if d["prev"] != i - 1:
+                d["ep"] += 1
+            d["prev"] = i
+            d["fin"] = t
+    for k, d in nulos_pos.items():
+        d["rango"] = sum(1 for t in tss if max(ciclos[t]) >= k)
+        c_asn = Counter(ciclos[t][k].strip() for t in tss if k in ciclos[t] and asn_valido(ciclos[t][k]))
+        d["asn"] = c_asn.most_common(1)[0][0] if c_asn else ""
+    n_ciclos_nulo = sum(1 for t in tss if saltos_nulos(t))
+    for k, d in nulos_pos.items():
+        d["tipo"] = "fijo" if d["rango"] and d["n"] >= 0.9 * d["rango"] else "esporadico"
+    fijos = sorted(k for k, d in nulos_pos.items() if d["tipo"] == "fijo")
+    n_ciclos_esp = sum(1 for t in tss if any(k not in fijos for k in saltos_nulos(t)))
+    W("")
+    W("-" * 74)
+    W("SALTOS SIN RESPUESTA (NULL) POR POSICION - ciclos que llegaron al destino")
+    W("-" * 74)
+    if nulos_pos:
+        W("  Ciclos con al menos un salto intermedio sin respuesta: {0} de {1} ({2})".format(
+            n_ciclos_nulo, len(tss), pct(n_ciclos_nulo, len(tss))))
+        if fijos:
+            W("  Saltos que no responden casi nunca (>= 90% de sus ciclos): {0}; son una caracteristica fija de la ruta.".format(
+                ", ".join(str(k) for k in fijos)))
+            W("  Ciclos con al menos un salto sin respuesta ESPORADICO: {0} de {1} ({2})".format(
+                n_ciclos_esp, len(tss), pct(n_ciclos_esp, len(tss))))
+        W("  {0:>5}{1:>8}{2:>9}{3:>8}{4:>14}  {5:<10}{6:<12}{7:<21}{8}".format(
+            "salto", "ciclos", "% rango", "rachas", "ciclos rango", "ASN modal", "tipo", "primero", "ultimo"))
+        for k in sorted(nulos_pos):
+            d = nulos_pos[k]
+            W("  {0:>5}{1:>8}{2:>9}{3:>8}{4:>14}  {5:<10}{6:<12}{7:<21}{8}".format(
+                k, d["n"], pct(d["n"], d["rango"]), d["ep"], d["rango"], d["asn"] or "-", d["tipo"], d["ini"], d["fin"]))
+        W("  (rachas = grupos de ciclos consecutivos; % rango = sobre los ciclos con al menos esa cantidad de saltos;")
+        W("   tipo fijo = sin respuesta en >= 90% de esos ciclos. ASN modal cuenta solo ciclos con ASN resuelto).")
+        W("  Un salto NULL no cambia la longitud si responde el ultimo salto, pero quita su ASN del AS-path colapsado.")
+    else:
+        W("  Ningun ciclo tiene saltos intermedios sin respuesta.")
 
     # ---- DESTINO: IP FINAL Y RTT
     dest_ips = analizar_ips_finales(tss, ult, rtts, a.dif_rtt_ms, a.dif_rtt_rel)
@@ -786,8 +905,13 @@ def main():
         W("  * {0} ciclos no llegaron al destino ({1} con ultimo salto privado): son perdidas de conectividad, no cambios de".format(
             len(no_alc), sum(1 for t in no_alc if es_privada(ult[t][1]))))
         W("    camino; se excluyeron de los conteos de caminos, tramos y bloques.")
-    n_as = real["AS-path y longitud"] + real["solo AS-path (misma longitud)"]
+    n_as_tot = real["AS-path y longitud"] + real["solo AS-path (misma longitud)"]
+    n_as = n_as_tot - len(nulo_ts)      # cambios de AS-path que son un cambio de ruta (sin los debidos a saltos NULL)
     n_lo = real["solo longitud (mismo AS-path)"]
+    if nulo_ts:
+        W("  * {0} de los {1} ciclos con cambio de AS-path se deben a saltos sin respuesta (NULL), no a un cambio de ruta: el".format(
+            len(nulo_ts), n_as_tot))
+        W("    AS-path colapsado pierde un AS cuyo salto no contesto (ver SALTOS SIN RESPUESTA POR POSICION).")
     if n_as == 0 and n_lo == 0:
         W("  * Camino estable: no hay cambios de AS-path ni de longitud en el periodo.")
     elif n_as == 0:
@@ -795,7 +919,7 @@ def main():
         W("    remocion de saltos en un AS, no cambio de proveedor ni de ruta BGP). Antes de interpretarlos como cambio de")
         W("    ruta, descartar antes que sean perdidas de conectividad (ya excluidas: ver DESTINO NO ALCANZADO).")
     else:
-        W("  * Hay {0} ciclos con cambio de AS-path (cambio de ruta a nivel de AS), {1} de solo longitud.".format(n_as, n_lo))
+        W("  * Hay {0} ciclos con cambio de AS-path real (cambio de ruta a nivel de AS), {1} de solo longitud.".format(n_as, n_lo))
     if cruce is not None:
         if cruce["ip_solo_long"] and n_as == 0:
             W("  * Los {0} ciclos con cambio_ip_asn son un ARTEFACTO de la comparacion posicional: coinciden con cambios".format(
@@ -808,6 +932,10 @@ def main():
         if cruce["ip_sin_camino"]:
             W("  * {0} ciclos con cambio_ip_asn SIN cambio de camino real: revisar (ASN que alterna en un salto".format(cruce["ip_sin_camino"]))
             W("    sin cambiar el AS-path colapsado, o ciclos fuera de secuencia).")
+        if cruce["asp_real"] or cruce["asp_otro"]:
+            W("  * INCONSISTENCIA: {0} cambios de AS-path reales sin cambio_ip_asn que no se explican por saltos sin respuesta;".format(
+                cruce["asp_real"] + cruce["asp_otro"]))
+            W("    revisar que el archivo de eventos corresponda a este historial (ver CRUCE 1 x 2).")
         if cruce["long_sin_real"] or cruce["real_sin_long"]:
             W("  * INCONSISTENCIA: hay diferencias entre cambio_longitud y la longitud medida del historial; revisar la regla.")
         else:
@@ -1020,6 +1148,16 @@ def main():
                           "distinto" if c["distinta"] else "equivalente"] if c else
                          ["", "", "", "referencia" if i_ == 0 and len(dest_ips["filas"]) > 1 else ""]))
     W("IP finales exportadas a: {0}  ({1} IP con muestra suficiente)".format(csvd, len(dest_ips["filas"])))
+    csvn = os.path.join(a.output_dir, "saltos_nulos{0}.csv".format(suf0))
+    with open(csvn, "w", newline="") if sys.version_info[0] >= 3 else open(csvn, "wb") as fn:
+        wn = csv.writer(fn)
+        wn.writerow(["salto", "ciclos_nulo", "ciclos_en_rango", "porcentaje", "rachas", "asn_modal", "tipo", "primero",
+                     "ultimo"])
+        for k in sorted(nulos_pos):
+            d = nulos_pos[k]
+            wn.writerow([k, d["n"], d["rango"], "{0:.2f}".format(100.0 * d["n"] / d["rango"]) if d["rango"] else "",
+                         d["ep"], d["asn"], d["tipo"], d["ini"], d["fin"]])
+    W("Saltos sin respuesta exportados a: {0}  ({1} posiciones)".format(csvn, len(nulos_pos)))
     csvl = os.path.join(a.output_dir, "diagnostico_longitudes{0}.csv".format(suf0))
     with open(csvl, "w", newline="") if sys.version_info[0] >= 3 else open(csvl, "wb") as fl:
         wl = csv.writer(fl)
@@ -1284,7 +1422,7 @@ footer{padding:4px 16px 16px;color:var(--mut);font-size:12px}
 <ul>
 <li><b>Ciclo:</b> encabezado con fecha, longitud, destino, AS-path y bloque. La tabla muestra IP, ASN y RTT por salto y, en "vs ciclo anterior", lo que cambió: IP anterior en naranja, variación de RTT (naranja si es de 5 ms o más) y "salto nuevo". La comparación es por posición: si se inserta un salto, los siguientes aparecen cambiados; el cambio real está en el primero.</li>
 <li><b>Bloques:</b> tramos sostenidos de igual longitud (≥ persistencia mínima de ciclos), unidos si solo los separan tramos transitorios. La cantidad de cambios de camino sostenidos es la de bloques menos uno. Clic: el rango pasa a ser ese bloque, así el grafo muestra solo sus caminos; haciendo clic en dos bloques seguidos se comparan sus grafos.</li>
-<li><b>Sin destino:</b> ciclos cuyo último salto no es el destino. Un último salto con IP privada (RFC1918) es la red local de la sonda: pérdida de conectividad, no cambio de ruta. Clic: selecciona el ciclo y muestra ±20 ciclos; con ◀ ▶ se ve qué pasó antes y después.</li>
+<li><b>Sin destino:</b> ciclos cuyo último salto no es el destino. Un último salto con IP privada (RFC1918 / CGNAT) es la red local de la sonda o de su ISP: pérdida de conectividad, no cambio de ruta. Clic: selecciona el ciclo y muestra ±20 ciclos; con ◀ ▶ se ve qué pasó antes y después.</li>
 <li><b>Eventos:</b> ciclos con <code>cambio_longitud</code> según el extractor, con una marca si coinciden con un ciclo sin destino o un evento de IP/ASN. Compararlos con los bloques permite descartar los parpadeos: un evento que no está en el borde de un bloque es transitorio. Queda vacía si no se pasó el archivo de eventos.</li>
 </ul>
 
