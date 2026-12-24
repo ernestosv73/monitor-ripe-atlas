@@ -4,6 +4,7 @@ from collections import Counter
 from itertools import groupby
 import pandas as pd
 
+
 def extraer_as_ixp_path(hops: list) -> str:
     """
     Construye el camino colapsado conservando ASNs e IXPs explícitos.
@@ -15,13 +16,14 @@ def extraer_as_ixp_path(hops: list) -> str:
             tokens.append(f"AS{h['asn']}")
         elif h.get("ixp") is not None:
             tokens.append(f"IXP:{h['ixp']}")
-            
+
     camino_colapsado = [clave for clave, _ in groupby(tokens)]
     return " -> ".join(camino_colapsado) if camino_colapsado else "SIN_AS_RESOLUBLE"
 
+
 def clasificar_persistencia(ciclos: int, saltos: int, saltos_modales: int, alcanzado: bool) -> str:
     """
-    Clasifica la persistencia del bloque según la cantidad de ciclos y la longitud modal.
+    Clasifica la persistencia del tramo según la cantidad de ciclos y la longitud modal.
     """
     if not alcanzado:
         if ciclos == 1:
@@ -40,73 +42,177 @@ def clasificar_persistencia(ciclos: int, saltos: int, saltos_modales: int, alcan
     else:
         return "sostenido_modal" if es_modal else "sostenido_no_modal"
 
-def imprimir_resumen_cli(df_bloques: pd.DataFrame, msm_id: int, probe_id: int, saltos_modales: int, ruta_csv: str):
+
+def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
     """
-    Imprime un resumen estructurado en la terminal, incluyendo las ventanas de tiempo
-    de cada aparición por cada camino único detectado.
+    Une tramos sostenidos (sostenido_modal / sostenido_no_modal) que comparten
+    exactamente el mismo camino y la misma longitud de saltos cuando entre ellos
+    solo ocurren parpadeos o transitorios (1 a 3 ciclos).
+    Si ocurre un tramo sostenido diferente (otro camino, otra longitud o caída sostenida),
+    se cierra el bloque actual y se inicia uno nuevo.
     """
-    total_ciclos = df_bloques["ciclos"].sum()
-    ciclos_ok = df_bloques[df_bloques["estado_alcance"] == "ALCANZADO"]["ciclos"].sum()
+    categorias_sostenidas_validas = {"sostenido_modal", "sostenido_no_modal"}
+
+    bloques = []
+    bloque_actual = None
+
+    for _, tramo in df_tramos.iterrows():
+        pers = tramo["persistencia"]
+        es_sostenido_valido = pers in categorias_sostenidas_validas
+
+        if es_sostenido_valido:
+            if bloque_actual is None:
+                bloque_actual = {
+                    "inicio": tramo["inicio"],
+                    "fin": tramo["fin"],
+                    "ciclos": int(tramo["ciclos"]),
+                    "tramos_sostenidos": 1,
+                    "longitud": int(tramo["saltos"]),
+                    "camino": tramo["as_ixp_path"],
+                }
+            else:
+                if (
+                    tramo["as_ixp_path"] == bloque_actual["camino"]
+                    and int(tramo["saltos"]) == bloque_actual["longitud"]
+                ):
+                    bloque_actual["fin"] = tramo["fin"]
+                    bloque_actual["ciclos"] += int(tramo["ciclos"])
+                    bloque_actual["tramos_sostenidos"] += 1
+                else:
+                    bloques.append(bloque_actual)
+                    bloque_actual = {
+                        "inicio": tramo["inicio"],
+                        "fin": tramo["fin"],
+                        "ciclos": int(tramo["ciclos"]),
+                        "tramos_sostenidos": 1,
+                        "longitud": int(tramo["saltos"]),
+                        "camino": tramo["as_ixp_path"],
+                    }
+        else:
+            if pers == "sostenido_sin_alcance" and bloque_actual is not None:
+                bloques.append(bloque_actual)
+                bloque_actual = None
+
+    if bloque_actual is not None:
+        bloques.append(bloque_actual)
+
+    if not bloques:
+        return pd.DataFrame(
+            columns=[
+                "bloque_id",
+                "inicio",
+                "fin",
+                "duracion_h",
+                "ciclos",
+                "tramos_sostenidos",
+                "longitud",
+                "camino",
+            ]
+        )
+
+    df_bloques = pd.DataFrame(bloques)
+    df_bloques.insert(0, "bloque_id", range(1, len(df_bloques) + 1))
+
+    dt_inicio = pd.to_datetime(df_bloques["inicio"])
+    dt_fin = pd.to_datetime(df_bloques["fin"])
+    df_bloques["duracion_h"] = ((dt_fin - dt_inicio).dt.total_seconds() / 3600.0).round(2)
+
+    columnas_ordenadas = [
+        "bloque_id",
+        "inicio",
+        "fin",
+        "duracion_h",
+        "ciclos",
+        "tramos_sostenidos",
+        "longitud",
+        "camino",
+    ]
+    return df_bloques[columnas_ordenadas]
+
+
+def imprimir_resumen_cli(
+    df_tramos: pd.DataFrame,
+    df_bloques: pd.DataFrame,
+    msm_id: int,
+    probe_id: int,
+    saltos_modales: int,
+    ruta_tramos_csv: str,
+    ruta_bloques_csv: str,
+):
+    total_ciclos = df_tramos["ciclos"].sum()
+    ciclos_ok = df_tramos[df_tramos["estado_alcance"] == "ALCANZADO"]["ciclos"].sum()
     ciclos_fail = total_ciclos - ciclos_ok
     pct_ok = (ciclos_ok / total_ciclos * 100) if total_ciclos > 0 else 0
 
-    inicio_global = df_bloques["inicio"].iloc[0]
-    fin_global = df_bloques["fin"].iloc[-1]
+    inicio_global = df_tramos["inicio"].iloc[0]
+    fin_global = df_tramos["fin"].iloc[-1]
 
-    print("\n" + "=" * 95)
+    print("\n" + "=" * 98)
     print(f" RESUMEN DE VERIFICACIÓN DE CAMINOS | MSM ID: {msm_id} | PROBE ID: {probe_id}")
-    print("=" * 95)
+    print("=" * 98)
     print(f" Ventana analizada : {inicio_global}  -->  {fin_global}")
     print(f" Total de ciclos   : {total_ciclos} (Alcanzados: {ciclos_ok} [{pct_ok:.2f}%] | Fallidos: {ciclos_fail})")
     print(f" Saltos IP modales : {saltos_modales}")
-    print(f" Total de bloques  : {len(df_bloques)}")
-    print("-" * 95)
+    print(f" Total de tramos   : {len(df_tramos)}  |  Total de bloques consolidados: {len(df_bloques)}")
+    print("-" * 98)
 
-    # 1. Resumen por categoría de persistencia
-    print(" DISTRIBUCIÓN POR PERSISTENCIA:")
+    print(" DISTRIBUCIÓN DE TRAMOS POR PERSISTENCIA:")
     resumen_pers = (
-        df_bloques.groupby("persistencia")
-        .agg(bloques=("bloque_id", "count"), ciclos=("ciclos", "sum"))
+        df_tramos.groupby("persistencia")
+        .agg(tramos=("tramo_id", "count"), ciclos=("ciclos", "sum"))
         .sort_values(by="ciclos", ascending=False)
     )
     for pers, row in resumen_pers.iterrows():
-        pct_c = (row["ciclos"] / total_ciclos * 100)
-        print(f"   • {pers:<25} : {row['bloques']:>3} bloques | {row['ciclos']:>5} ciclos ({pct_c:>5.2f}%)")
+        pct_c = row["ciclos"] / total_ciclos * 100
+        print(f"   • {pers:<25} : {row['tramos']:>3} tramos  | {row['ciclos']:>5} ciclos ({pct_c:>5.2f}%)")
 
-    print("-" * 95)
+    print("-" * 98)
 
-    # 2. Desglose de ventanas de tiempo por cada camino único
-    print(" CAMINOS ÚNICOS Y SUS VENTANAS DE TIEMPO:")
-    
-    # Ordenar caminos únicos por volumen total de ciclos descendente
+    print(" CAMINOS ÚNICOS Y SUS TRAMOS:")
     orden_caminos = (
-        df_bloques.groupby("as_ixp_path")["ciclos"]
+        df_tramos.groupby("as_ixp_path")["ciclos"]
         .sum()
         .sort_values(ascending=False)
         .index
     )
 
     for path in orden_caminos:
-        sub_df = df_bloques[df_bloques["as_ixp_path"] == path]
+        sub_df = df_tramos[df_tramos["as_ixp_path"] == path]
         ciclos_path = sub_df["ciclos"].sum()
-        pct_path = (ciclos_path / total_ciclos * 100)
-        
+        pct_path = ciclos_path / total_ciclos * 100
+
         print(f"\n >> CAMINO: {path}")
-        print(f"    Total: {ciclos_path} ciclos ({pct_path:.2f}%) en {len(sub_df)} bloques")
-        
+        print(f"    Total: {ciclos_path} ciclos ({pct_path:.2f}%) en {len(sub_df)} tramos")
+
         for _, row in sub_df.iterrows():
             print(
-                f"      - Bloque #{row['bloque_id']:<2} | "
+                f"      - Tramo #{row['tramo_id']:<3} | "
                 f"{row['inicio']} -> {row['fin']} | "
                 f"{row['ciclos']:>4} ciclos | "
                 f"{row['saltos']:>2} hops | "
                 f"[{row['persistencia']}]"
             )
 
-    print("\n" + "=" * 95)
-    print(f" [OK] CSV exportado en: {ruta_csv}\n")
+    print("\n" + "-" * 98)
 
-def verificar_caminos(ruta_json: str, ruta_salida_csv: str = None) -> pd.DataFrame:
+    print(" BLOQUES CONSOLIDADOS (TRAMOS SOSTENIDOS UNIDOS DE IGUAL LONGITUD):")
+    if df_bloques.empty:
+        print("   (No se detectaron bloques sostenidos)")
+    else:
+        for _, b in df_bloques.iterrows():
+            print(
+                f"   [Bloque #{b['bloque_id']:<2}] {b['inicio']} -> {b['fin']} "
+                f"({b['duracion_h']:>6.2f} h | {b['ciclos']:>4} ciclos | "
+                f"{b['tramos_sostenidos']:>2} tramos | {b['longitud']:>2} hops) "
+                f"=> {b['camino']}"
+            )
+
+    print("=" * 98)
+    print(f" [OK] CSV Tramos  : {ruta_tramos_csv}")
+    print(f" [OK] CSV Bloques : {ruta_bloques_csv}\n")
+
+
+def verificar_caminos(ruta_json: str):
     with open(ruta_json, "r", encoding="utf-8") as f:
         data = json.load(f)
 
@@ -117,10 +223,8 @@ def verificar_caminos(ruta_json: str, ruta_salida_csv: str = None) -> pd.DataFra
     if not traceroutes:
         raise ValueError(f"El archivo {ruta_json} no contiene traceroutes.")
 
-    # 1. Ordenar cronológicamente
     traceroutes_ord = sorted(traceroutes, key=lambda x: x["timestamp"])
 
-    # 2. Procesar cada ciclo
     registros_ciclos = []
     for tr in traceroutes_ord:
         path = tr.get("path", [])
@@ -132,34 +236,33 @@ def verificar_caminos(ruta_json: str, ruta_salida_csv: str = None) -> pd.DataFra
         cantidad_saltos = len(path)
         as_path = extraer_as_ixp_path(path) if alcanzado else "NO_ALCANZADO"
 
-        registros_ciclos.append({
-            "datetime": tr["datetime"],
-            "timestamp": tr["timestamp"],
-            "alcanzado": alcanzado,
-            "as_ixp_path": as_path,
-            "saltos": cantidad_saltos
-        })
+        registros_ciclos.append(
+            {
+                "datetime": tr["datetime"],
+                "timestamp": tr["timestamp"],
+                "alcanzado": alcanzado,
+                "as_ixp_path": as_path,
+                "saltos": cantidad_saltos,
+            }
+        )
 
     df_ciclos = pd.DataFrame(registros_ciclos)
 
-    # 3. Calcular longitud de saltos modal
     saltos_validos = df_ciclos[df_ciclos["alcanzado"]]["saltos"]
     if not saltos_validos.empty:
         saltos_modales = Counter(saltos_validos).most_common(1)[0][0]
     else:
         saltos_modales = Counter(df_ciclos["saltos"]).most_common(1)[0][0]
 
-    # 4. Agrupar ciclos consecutivos idénticos
-    cambio_bloque = (
-        (df_ciclos["alcanzado"] != df_ciclos["alcanzado"].shift()) |
-        (df_ciclos["as_ixp_path"] != df_ciclos["as_ixp_path"].shift()) |
-        (df_ciclos["saltos"] != df_ciclos["saltos"].shift())
+    cambio_tramo = (
+        (df_ciclos["alcanzado"] != df_ciclos["alcanzado"].shift())
+        | (df_ciclos["as_ixp_path"] != df_ciclos["as_ixp_path"].shift())
+        | (df_ciclos["saltos"] != df_ciclos["saltos"].shift())
     )
-    df_ciclos["bloque_id"] = cambio_bloque.cumsum()
+    df_ciclos["tramo_id"] = cambio_tramo.cumsum()
 
-    # 5. Consolidar bloques
-    bloques = []
-    for bloque_id, grupo in df_ciclos.groupby("bloque_id"):
+    tramos = []
+    for tramo_id, grupo in df_ciclos.groupby("tramo_id"):
         ciclos = len(grupo)
         alcanzado = bool(grupo["alcanzado"].iloc[0])
         as_path = grupo["as_ixp_path"].iloc[0]
@@ -167,29 +270,43 @@ def verificar_caminos(ruta_json: str, ruta_salida_csv: str = None) -> pd.DataFra
 
         persistencia = clasificar_persistencia(ciclos, saltos, saltos_modales, alcanzado)
 
-        bloques.append({
-            "msm_id": msm_id,
-            "probe_id": probe_id,
-            "bloque_id": int(bloque_id),
-            "inicio": grupo["datetime"].iloc[0],
-            "fin": grupo["datetime"].iloc[-1],
-            "ciclos": ciclos,
-            "estado_alcance": "ALCANZADO" if alcanzado else "NO_ALCANZADO",
-            "as_ixp_path": as_path,
-            "saltos": saltos,
-            "saltos_modales": int(saltos_modales),
-            "persistencia": persistencia
-        })
+        tramos.append(
+            {
+                "msm_id": msm_id,
+                "probe_id": probe_id,
+                "tramo_id": int(tramo_id),
+                "inicio": grupo["datetime"].iloc[0],
+                "fin": grupo["datetime"].iloc[-1],
+                "ciclos": ciclos,
+                "estado_alcance": "ALCANZADO" if alcanzado else "NO_ALCANZADO",
+                "as_ixp_path": as_path,
+                "saltos": saltos,
+                "saltos_modales": int(saltos_modales),
+                "persistencia": persistencia,
+            }
+        )
 
-    df_bloques = pd.DataFrame(bloques)
+    df_tramos = pd.DataFrame(tramos)
+    df_bloques = construir_bloques_longitud(df_tramos)
 
-    if ruta_salida_csv is None:
-        ruta_salida_csv = f"bloques_msm{msm_id}_probe{probe_id}.csv"
+    ruta_tramos_csv = f"tramos_msm{msm_id}_probe{probe_id}.csv"
+    ruta_bloques_csv = f"bloques_longitud_msm{msm_id}_probe{probe_id}.csv"
 
-    df_bloques.to_csv(ruta_salida_csv, index=False, encoding="utf-8")
-    imprimir_resumen_cli(df_bloques, msm_id, probe_id, saltos_modales, ruta_salida_csv)
+    df_tramos.to_csv(ruta_tramos_csv, index=False, encoding="utf-8")
+    df_bloques.to_csv(ruta_bloques_csv, index=False, encoding="utf-8")
 
-    return df_bloques
+    imprimir_resumen_cli(
+        df_tramos,
+        df_bloques,
+        msm_id,
+        probe_id,
+        saltos_modales,
+        ruta_tramos_csv,
+        ruta_bloques_csv,
+    )
+
+    return df_tramos, df_bloques
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
