@@ -12,7 +12,7 @@ def consultar_json_url(url: str, reintentos: int = 2, timeout: int = 10) -> dict
     fallos esporádicos de timeout o bloqueo en las APIs de RIPE.
     """
     headers = {
-        "User-Agent": "Mozilla/5.0 (RIPE-Atlas-Path-Analyzer/1.2)",
+        "User-Agent": "Mozilla/5.0 (RIPE-Atlas-Path-Analyzer/1.3)",
         "Accept": "application/json",
     }
     for intento in range(reintentos + 1):
@@ -92,12 +92,32 @@ def obtener_metadatos_sonda(probe_id: str, df_sonda: pd.DataFrame) -> dict:
 
 def normalizar_camino_sufijo(camino: str) -> str:
     """
-    Elimina el primer token (ASN de origen de la sonda) para comparar el camino
-    de tránsito/peering compartido hacia el destino.
+    Normaliza el camino para comparar el tránsito/peering compartido hacia el destino:
+      1. Si el camino comienza con 'IXP:', NO recorta el primer token (un IXP nunca es
+         un AS de origen, es un punto de intercambio intermedio).
+      2. Si comienza con un 'AS...' y tiene más de 2 tokens (ej. 'AS27651 -> IXP:PIT Sant -> AS27678'),
+         elimina el AS de origen ('IXP:PIT Sant -> AS27678').
+      3. Si comienza con un 'AS...' y tiene exactamente 2 tokens (ej. 'AS14593 -> AS52234'),
+         indica peering directo sin intermediarios ('DIRECTO -> AS52234'), evitando mezclarlo
+         con rutas que sí pasan por un IXP o tránsito.
     """
     partes = [p.strip() for p in camino.split("->")]
-    if len(partes) > 1:
-        return " -> ".join(partes[1:])
+    if not partes:
+        return camino
+
+    primer_token = partes[0]
+
+    # Nunca recortar si empieza con IXP:
+    if primer_token.startswith("IXP:"):
+        return " -> ".join(partes)
+
+    # Si empieza con un AS de origen:
+    if primer_token.startswith("AS"):
+        if len(partes) == 2:
+            return f"DIRECTO -> {partes[1]}"
+        elif len(partes) > 2:
+            return " -> ".join(partes[1:])
+
     return camino
 
 
@@ -233,7 +253,6 @@ def calcular_intersecciones_temporales(
             continue
 
         for camino, grupo in activos.groupby(col_camino):
-            # Ordenar filas por probe_id numérico
             grupo_ord = grupo.copy()
             grupo_ord["pid_sort"] = grupo_ord["probe_id"].apply(lambda x: int(x) if str(x).isdigit() else 0)
             grupo_ord = grupo_ord.sort_values(by=["pid_sort", "probe_id"]).drop_duplicates(subset=["probe_id"])
