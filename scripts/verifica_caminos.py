@@ -12,6 +12,33 @@ def formatear_fecha(dt_str: str) -> str:
     return pd.to_datetime(dt_str).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def extraer_target_info(data: dict, traceroutes_ord: list) -> tuple[str, str]:
+    """
+    Extrae la IP/Host del target desde la cabecera del JSON de Path Analysis
+    o, como respaldo, desde el último salto alcanzado en los traceroutes.
+    """
+    target_ip = (
+        data.get("targetIp")
+        or data.get("destinationIp")
+        or data.get("dst_addr")
+        or data.get("target")
+    )
+    target_name = data.get("targetName") or data.get("dst_name") or ""
+
+    if not target_ip:
+        for tr in traceroutes_ord:
+            path = tr.get("path", [])
+            if path:
+                ultimo = path[-1]
+                if ultimo.get("ip") is not None and ultimo.get("rtt") is not None:
+                    target_ip = ultimo.get("ip")
+                    if not target_name and ultimo.get("hostname"):
+                        target_name = ultimo.get("hostname")
+                    break
+
+    return (target_ip or "DESCONOCIDA"), target_name
+
+
 def extraer_as_ixp_path(hops: list) -> str:
     """
     Construye el camino colapsado conservando ASNs e IXPs explícitos.
@@ -50,13 +77,39 @@ def clasificar_persistencia(ciclos: int, saltos: int, saltos_modales: int, alcan
         return "sostenido_modal" if es_modal else "sostenido_no_modal"
 
 
+def clasificar_rol_caminos(df_bloques: pd.DataFrame) -> pd.DataFrame:
+    """
+    Clasifica cada camino dentro de df_bloques como:
+      - PRINCIPAL: El camino con mayor cantidad acumulada de ciclos sostenidos.
+      - ALTERNA_ESTRUCTURAL: Camino alterno que aparece en el último bloque y dura >= 48h (cambio de peering).
+      - ALTERNA_TEMPORAL: Camino alterno transitorio o de contingencia (desvíos puntuales).
+    """
+    if df_bloques.empty:
+        df_bloques["rol_camino"] = pd.Series(dtype=str)
+        return df_bloques
+
+    ciclos_por_camino = df_bloques.groupby("camino")["ciclos"].sum().sort_values(ascending=False)
+    camino_principal = ciclos_por_camino.index[0]
+    ultimo_camino = df_bloques["camino"].iloc[-1]
+    ultima_duracion = float(df_bloques["duracion_h"].iloc[-1])
+
+    def asignar_rol(row) -> str:
+        cam = row["camino"]
+        if cam == camino_principal:
+            return "PRINCIPAL"
+        if cam == ultimo_camino and ultima_duracion >= 48.0:
+            return "ALTERNA_ESTRUCTURAL"
+        return "ALTERNA_TEMPORAL"
+
+    df_bloques["rol_camino"] = df_bloques.apply(asignar_rol, axis=1)
+    return df_bloques
+
+
 def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
     """
     Une tramos sostenidos (sostenido_modal / sostenido_no_modal) que comparten
     exactamente el mismo camino y la misma longitud de saltos cuando entre ellos
     solo ocurren parpadeos o transitorios (1 a 3 ciclos).
-    Si ocurre un tramo sostenido diferente (otro camino, otra longitud o caída sostenida),
-    se cierra el bloque actual y se inicia uno nuevo.
     """
     categorias_sostenidas_validas = {"sostenido_modal", "sostenido_no_modal"}
 
@@ -113,6 +166,7 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
                 "ciclos",
                 "tramos_sostenidos",
                 "longitud",
+                "rol_camino",
                 "camino",
             ]
         )
@@ -124,6 +178,8 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
     dt_fin = pd.to_datetime(df_bloques["fin"])
     df_bloques["duracion_h"] = ((dt_fin - dt_inicio).dt.total_seconds() / 3600.0).round(2)
 
+    df_bloques = clasificar_rol_caminos(df_bloques)
+
     columnas_ordenadas = [
         "bloque_id",
         "inicio",
@@ -132,6 +188,7 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
         "ciclos",
         "tramos_sostenidos",
         "longitud",
+        "rol_camino",
         "camino",
     ]
     return df_bloques[columnas_ordenadas]
@@ -172,6 +229,8 @@ def imprimir_resumen_cli(
     df_sin_destino: pd.DataFrame,
     msm_id: int,
     probe_id: int,
+    target_ip: str,
+    target_name: str,
     saltos_modales: int,
     ruta_tramos_csv: str,
     ruta_bloques_csv: str,
@@ -184,14 +243,22 @@ def imprimir_resumen_cli(
     inicio_global = df_tramos["inicio"].iloc[0]
     fin_global = df_tramos["fin"].iloc[-1]
 
-    print("\n" + "=" * 98)
+    target_str = f"{target_ip} ({target_name})" if target_name and target_name != target_ip else target_ip
+
+    # Mapa de rol por camino para mostrarlo también en el desglose de caminos únicos
+    mapa_roles = {}
+    if not df_bloques.empty:
+        mapa_roles = dict(zip(df_bloques["camino"], df_bloques["rol_camino"]))
+
+    print("\n" + "=" * 105)
     print(f" RESUMEN DE VERIFICACIÓN DE CAMINOS | MSM ID: {msm_id} | PROBE ID: {probe_id}")
-    print("=" * 98)
+    print("=" * 105)
+    print(f" Target evaluado   : {target_str}")
     print(f" Ventana analizada : {inicio_global}  -->  {fin_global}")
     print(f" Total de ciclos   : {total_ciclos} (Alcanzados: {ciclos_ok} [{pct_ok:.2f}%] | Fallidos: {ciclos_fail})")
     print(f" Saltos IP modales : {saltos_modales}")
     print(f" Total de tramos   : {len(df_tramos)}  |  Total de bloques consolidados: {len(df_bloques)}")
-    print("-" * 98)
+    print("-" * 105)
 
     # 1. Distribución por persistencia (Tramos)
     print(" DISTRIBUCIÓN DE TRAMOS POR PERSISTENCIA:")
@@ -204,7 +271,7 @@ def imprimir_resumen_cli(
         pct_c = row["ciclos"] / total_ciclos * 100
         print(f"   • {pers:<25} : {row['tramos']:>3} tramos  | {row['ciclos']:>5} ciclos ({pct_c:>5.2f}%)")
 
-    print("-" * 98)
+    print("-" * 105)
 
     # 2. Desglose de tramos por camino único
     print(" CAMINOS ÚNICOS Y SUS TRAMOS:")
@@ -223,7 +290,8 @@ def imprimir_resumen_cli(
         if path == "NO_ALCANZADO":
             print(f"\n >> DESTINO: {path}")
         else:
-            print(f"\n >> CAMINO: {path}")
+            rol_tag = mapa_roles.get(path, "SOLO_TRANSITORIO/PARPADEO")
+            print(f"\n >> CAMINO [{rol_tag}]: {path}")
         print(f"    Total: {ciclos_path} ciclos ({pct_path:.2f}%) en {len(sub_df)} tramos")
 
         for _, row in sub_df.iterrows():
@@ -235,7 +303,7 @@ def imprimir_resumen_cli(
                 f"[{row['persistencia']}]"
             )
 
-    print("\n" + "-" * 98)
+    print("\n" + "-" * 105)
 
     # 3. Resumen de Bloques Consolidados (Tramos sostenidos unidos)
     print(" BLOQUES CONSOLIDADOS (TRAMOS SOSTENIDOS UNIDOS DE IGUAL LONGITUD):")
@@ -247,10 +315,10 @@ def imprimir_resumen_cli(
                 f"   [Bloque #{b['bloque_id']:<2}] {b['inicio']} -> {b['fin']} "
                 f"({b['duracion_h']:>6.2f} h | {b['ciclos']:>4} ciclos | "
                 f"{b['tramos_sostenidos']:>2} tramos | {b['longitud']:>2} hops) "
-                f"=> {b['camino']}"
+                f"[{b['rol_camino']}] => {b['camino']}"
             )
 
-    print("\n" + "-" * 98)
+    print("\n" + "-" * 105)
 
     # 4. Control interno: Bloques consolidados target sin destino
     print(" BLOQUES CONSOLIDADOS TARGET SIN DESTINO (CORTES SOSTENIDOS DE ALCANCE):")
@@ -264,7 +332,7 @@ def imprimir_resumen_cli(
                 f"{sd['saltos_observados']:>2} hops) => DESTINO: NO_ALCANZADO"
             )
 
-    print("=" * 98)
+    print("=" * 105)
     print(f" [OK] CSV Tramos  : {ruta_tramos_csv}")
     print(f" [OK] CSV Bloques : {ruta_bloques_csv}\n")
 
@@ -281,6 +349,7 @@ def verificar_caminos(ruta_json: str):
         raise ValueError(f"El archivo {ruta_json} no contiene traceroutes.")
 
     traceroutes_ord = sorted(traceroutes, key=lambda x: x["timestamp"])
+    target_ip, target_name = extraer_target_info(data, traceroutes_ord)
 
     registros_ciclos = []
     for tr in traceroutes_ord:
@@ -331,6 +400,7 @@ def verificar_caminos(ruta_json: str):
             {
                 "msm_id": msm_id,
                 "probe_id": probe_id,
+                "target_ip": target_ip,
                 "tramo_id": int(tramo_id),
                 "inicio": grupo["datetime"].iloc[0],
                 "fin": grupo["datetime"].iloc[-1],
@@ -347,6 +417,9 @@ def verificar_caminos(ruta_json: str):
     df_bloques = construir_bloques_longitud(df_tramos)
     df_sin_destino = construir_bloques_sin_destino(df_tramos)
 
+    if not df_bloques.empty:
+        df_bloques.insert(1, "target_ip", target_ip)
+
     ruta_tramos_csv = f"tramos_msm{msm_id}_probe{probe_id}.csv"
     ruta_bloques_csv = f"bloques_longitud_msm{msm_id}_probe{probe_id}.csv"
 
@@ -359,6 +432,8 @@ def verificar_caminos(ruta_json: str):
         df_sin_destino,
         msm_id,
         probe_id,
+        target_ip,
+        target_name,
         saltos_modales,
         ruta_tramos_csv,
         ruta_bloques_csv,
