@@ -5,6 +5,13 @@ from itertools import groupby
 import pandas as pd
 
 
+def formatear_fecha(dt_str: str) -> str:
+    """
+    Convierte formato ISO '2026-10-01T16:32:47.000Z' a '2026-10-01 16:32:47'.
+    """
+    return pd.to_datetime(dt_str).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def extraer_as_ixp_path(hops: list) -> str:
     """
     Construye el camino colapsado conservando ASNs e IXPs explícitos.
@@ -130,9 +137,39 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
     return df_bloques[columnas_ordenadas]
 
 
+def construir_bloques_sin_destino(df_tramos: pd.DataFrame) -> pd.DataFrame:
+    """
+    Construye bloques consolidados de periodos donde el target no fue alcanzado
+    (sostenido_sin_alcance), para auditar por CLI los cortes que separan bloques válidos.
+    """
+    df_sin = df_tramos[df_tramos["persistencia"] == "sostenido_sin_alcance"].copy()
+    if df_sin.empty:
+        return pd.DataFrame(
+            columns=["sin_destino_id", "inicio", "fin", "duracion_h", "ciclos", "saltos_observados"]
+        )
+
+    registros = []
+    for idx, (_, row) in enumerate(df_sin.iterrows(), start=1):
+        dt_ini = pd.to_datetime(row["inicio"])
+        dt_fin = pd.to_datetime(row["fin"])
+        dur_h = round((dt_fin - dt_ini).total_seconds() / 3600.0, 2)
+        registros.append(
+            {
+                "sin_destino_id": idx,
+                "inicio": row["inicio"],
+                "fin": row["fin"],
+                "duracion_h": dur_h,
+                "ciclos": int(row["ciclos"]),
+                "saltos_observados": int(row["saltos"]),
+            }
+        )
+    return pd.DataFrame(registros)
+
+
 def imprimir_resumen_cli(
     df_tramos: pd.DataFrame,
     df_bloques: pd.DataFrame,
+    df_sin_destino: pd.DataFrame,
     msm_id: int,
     probe_id: int,
     saltos_modales: int,
@@ -156,6 +193,7 @@ def imprimir_resumen_cli(
     print(f" Total de tramos   : {len(df_tramos)}  |  Total de bloques consolidados: {len(df_bloques)}")
     print("-" * 98)
 
+    # 1. Distribución por persistencia (Tramos)
     print(" DISTRIBUCIÓN DE TRAMOS POR PERSISTENCIA:")
     resumen_pers = (
         df_tramos.groupby("persistencia")
@@ -168,6 +206,7 @@ def imprimir_resumen_cli(
 
     print("-" * 98)
 
+    # 2. Desglose de tramos por camino único
     print(" CAMINOS ÚNICOS Y SUS TRAMOS:")
     orden_caminos = (
         df_tramos.groupby("as_ixp_path")["ciclos"]
@@ -181,7 +220,10 @@ def imprimir_resumen_cli(
         ciclos_path = sub_df["ciclos"].sum()
         pct_path = ciclos_path / total_ciclos * 100
 
-        print(f"\n >> CAMINO: {path}")
+        if path == "NO_ALCANZADO":
+            print(f"\n >> DESTINO: {path}")
+        else:
+            print(f"\n >> CAMINO: {path}")
         print(f"    Total: {ciclos_path} ciclos ({pct_path:.2f}%) en {len(sub_df)} tramos")
 
         for _, row in sub_df.iterrows():
@@ -195,6 +237,7 @@ def imprimir_resumen_cli(
 
     print("\n" + "-" * 98)
 
+    # 3. Resumen de Bloques Consolidados (Tramos sostenidos unidos)
     print(" BLOQUES CONSOLIDADOS (TRAMOS SOSTENIDOS UNIDOS DE IGUAL LONGITUD):")
     if df_bloques.empty:
         print("   (No se detectaron bloques sostenidos)")
@@ -205,6 +248,20 @@ def imprimir_resumen_cli(
                 f"({b['duracion_h']:>6.2f} h | {b['ciclos']:>4} ciclos | "
                 f"{b['tramos_sostenidos']:>2} tramos | {b['longitud']:>2} hops) "
                 f"=> {b['camino']}"
+            )
+
+    print("\n" + "-" * 98)
+
+    # 4. Control interno: Bloques consolidados target sin destino
+    print(" BLOQUES CONSOLIDADOS TARGET SIN DESTINO (CORTES SOSTENIDOS DE ALCANCE):")
+    if df_sin_destino.empty:
+        print("   (No se detectaron cortes sostenidos sin destino)")
+    else:
+        for _, sd in df_sin_destino.iterrows():
+            print(
+                f"   [Corte #{sd['sin_destino_id']:<2}] {sd['inicio']} -> {sd['fin']} "
+                f"({sd['duracion_h']:>6.2f} h | {sd['ciclos']:>4} ciclos | "
+                f"{sd['saltos_observados']:>2} hops) => DESTINO: NO_ALCANZADO"
             )
 
     print("=" * 98)
@@ -238,7 +295,7 @@ def verificar_caminos(ruta_json: str):
 
         registros_ciclos.append(
             {
-                "datetime": tr["datetime"],
+                "datetime": formatear_fecha(tr["datetime"]),
                 "timestamp": tr["timestamp"],
                 "alcanzado": alcanzado,
                 "as_ixp_path": as_path,
@@ -288,6 +345,7 @@ def verificar_caminos(ruta_json: str):
 
     df_tramos = pd.DataFrame(tramos)
     df_bloques = construir_bloques_longitud(df_tramos)
+    df_sin_destino = construir_bloques_sin_destino(df_tramos)
 
     ruta_tramos_csv = f"tramos_msm{msm_id}_probe{probe_id}.csv"
     ruta_bloques_csv = f"bloques_longitud_msm{msm_id}_probe{probe_id}.csv"
@@ -298,6 +356,7 @@ def verificar_caminos(ruta_json: str):
     imprimir_resumen_cli(
         df_tramos,
         df_bloques,
+        df_sin_destino,
         msm_id,
         probe_id,
         saltos_modales,
@@ -305,7 +364,7 @@ def verificar_caminos(ruta_json: str):
         ruta_bloques_csv,
     )
 
-    return df_tramos, df_bloques
+    return df_tramos, df_bloques, df_sin_destino
 
 
 if __name__ == "__main__":
