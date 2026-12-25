@@ -411,8 +411,7 @@ def _distancia_bhattacharyya(m1, s1, m2, s2):
 
 
 def fusionar_estados_automatico(estados_por_secuencia, todos_rtts, umbral_db):
-    print("
-[FASE 3b] Fusionando estados automáticamente (Bhattacharyya + Complete Linkage)...")
+    print("\n[FASE 3b] Fusionando estados automáticamente (Bhattacharyya + Complete Linkage)...")
     print("  - Umbral D_B: {:.2f}".format(umbral_db))
 
     flat_states = [int(e) for arr in estados_por_secuencia for e in arr]
@@ -763,7 +762,7 @@ def exportar_resultados(serie_completa, secuencias, estados_por_secuencia, estad
             ])
     print("  - Cambios de ruta: {} ({} cambios)".format(path_cr, len(cambios_ruta)))
 
-    # 3. Puntos de cambio (ahora incluye bloque_id y camino para el cruce posterior)
+    # 3. Puntos de cambio
     path_cp = os.path.join(output_dir, 'change_points{}{}.csv'.format(ids_suffix, fusion_suffix))
     with open(path_cp, 'w') as f:
         writer = csv.writer(f)
@@ -775,92 +774,48 @@ def exportar_resultados(serie_completa, secuencias, estados_por_secuencia, estad
 
     # 4. Resumen ejecutivo
     with open(os.path.join(output_dir, 'resumen_ejecucion{}{}.txt'.format(ids_suffix, fusion_suffix)), 'w') as f:
-        f.write("=" * 70 + "
-RESUMEN DE EJECUCIÓN HDP-HMM (ANÁLISIS POR BLOQUES)
-" + "=" * 70 + "
-
-")
+        f.write("=" * 70 + "\nRESUMEN DE EJECUCIÓN HDP-HMM (ANÁLISIS POR BLOQUES)\n" + "=" * 70 + "\n\n")
         if measurement_id and probe_id:
-            f.write("Measurement ID: {}
-Probe ID: {}
-
-".format(measurement_id, probe_id))
-        f.write("Fecha: {}
-Dataset: {} puntos temporales
-".format(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), len(serie_completa)))
-        f.write("Rango temporal: {} a {}
-Tipo de fusión: {}
-
-".format(serie_completa[0][0], serie_completa[-1][0], tipo_fusion or 'Ninguna'))
+            f.write("Measurement ID: {}\nProbe ID: {}\n\n".format(measurement_id, probe_id))
+        f.write("Fecha: {}\nDataset: {} puntos temporales\n".format(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), len(serie_completa)))
+        f.write("Rango temporal: {} a {}\nTipo de fusión: {}\n\n".format(serie_completa[0][0], serie_completa[-1][0], tipo_fusion or 'Ninguna'))
 
         rtts = [rtt for _, rtt, _ in serie_completa]
-        f.write("--- ESTADÍSTICAS DE RTT ---
-Min: {:.2f} ms
-Max: {:.2f} ms
-Media: {:.2f} ms
-Desv. Est.: {:.2f} ms
-
-".format(
+        f.write("--- ESTADÍSTICAS DE RTT ---\nMin: {:.2f} ms\nMax: {:.2f} ms\nMedia: {:.2f} ms\nDesv. Est.: {:.2f} ms\n\n".format(
             min(rtts), max(rtts), np.mean(rtts), np.std(rtts)))
 
-        f.write("--- MODELO HDP-HMM ---
-Estados activos: {}
-Change-points detectados: {}
-
-".format(
+        f.write("--- MODELO HDP-HMM ---\nEstados activos: {}\nChange-points detectados: {}\n\n".format(
             len(set(int(e) for arr in estados_por_secuencia for e in arr)), len(change_points)))
 
-        f.write("--- CARACTERIZACIÓN DE SEGMENTOS ---
-")
-        f.write("Total de segmentos originales: {}
-".format(len(segmentos)))
-        f.write("Total de grupos agrupados: {}
-".format(len(segmentos_agrupados)))
-        f.write("Reducción: {:.1f}%
-
-".format(100.0 * (1 - len(segmentos_agrupados) / max(len(segmentos), 1))))
+        f.write("--- CARACTERIZACIÓN DE SEGMENTOS ---\n")
+        f.write("Total de segmentos originales: {}\n".format(len(segmentos)))
+        f.write("Total de grupos agrupados: {}\n".format(len(segmentos_agrupados)))
+        f.write("Reducción: {:.1f}%\n\n".format(100.0 * (1 - len(segmentos_agrupados) / max(len(segmentos), 1))))
 
         tipo_counts = defaultdict(int)
         for seg in segmentos:
             tipo_counts[seg['tipo_degradacion']] += 1
-        f.write("Distribución de segmentos originales:
-")
+        f.write("Distribución de segmentos originales:\n")
         for tipo, count in sorted(tipo_counts.items(), key=lambda x: -x[1]):
-            f.write("  {}: {} segmentos
-".format(tipo, count))
+            f.write("  {}: {} segmentos\n".format(tipo, count))
 
         tipo_counts_agrup = defaultdict(int)
         for grp in segmentos_agrupados:
             tipo_counts_agrup[grp['tipo_degradacion']] += 1
-        f.write("
-Distribución de grupos agrupados:
-")
+        f.write("\nDistribución de grupos agrupados:\n")
         for tipo, count in sorted(tipo_counts_agrup.items(), key=lambda x: -x[1]):
-            f.write("  {}: {} grupos
-".format(tipo, count))
+            f.write("  {}: {} grupos\n".format(tipo, count))
 
-        f.write("
---- RTT DE REFERENCIA POR RUTA (P25) ---
-")
+        f.write("\n--- RTT DE REFERENCIA POR RUTA (P25) ---\n")
         for lon in sorted((referencias or {}).keys()):
-            f.write("  {}: {:.2f} ms
-".format(lon, referencias[lon]))
-        f.write("
---- CAMBIOS DE RUTA ---
-Cambios de ruta clasificados: {}
-".format(len(cambios_ruta)))
+            f.write("  {}: {:.2f} ms\n".format(lon, referencias[lon]))
+        f.write("\n--- CAMBIOS DE RUTA ---\nCambios de ruta clasificados: {}\n".format(len(cambios_ruta)))
         for c in cambios_ruta:
-            f.write("  B{}->B{} ({}->{} saltos): {:.2f} -> {:.2f} ms (delta {:+.2f}) {}
-".format(
+            f.write("  B{}->B{} ({}->{} saltos): {:.2f} -> {:.2f} ms (delta {:+.2f}) {}\n".format(
                 c['bloque_anterior'], c['bloque_siguiente'], c['longitud_anterior'], c['longitud_siguiente'],
                 c['rtt_antes'], c['rtt_despues'], c['delta_rtt'], c['tipo_cambio']))
-        f.write("
---- PUNTOS DE CAMBIO ---
-Puntos de cambio detectados: {}
-".format(len(change_points)))
-        f.write("
-" + "=" * 70 + "
-")
+        f.write("\n--- PUNTOS DE CAMBIO ---\nPuntos de cambio detectados: {}\n".format(len(change_points)))
+        f.write("\n" + "=" * 70 + "\n")
 
 
 # ============================================================================
@@ -924,8 +879,7 @@ def main():
         measurement_id, probe_id = extraer_ids_de_nombre(args.json_crudo)
 
     if measurement_id and probe_id:
-        print("Measurement ID: {}
-Probe ID: {}".format(measurement_id, probe_id))
+        print("Measurement ID: {}\nProbe ID: {}".format(measurement_id, probe_id))
     print("=" * 70)
 
     bloques = cargar_bloques_desde_csv(args.bloques_csv)
@@ -938,8 +892,7 @@ Probe ID: {}".format(measurement_id, probe_id))
         print("[ERROR] No se pudieron cargar los datos del JSON o los bloques.")
         sys.exit(1)
 
-    print("
-[FASE 2] Procesando {} bloques coherentes...".format(len(bloques)))
+    print("\n[FASE 2] Procesando {} bloques coherentes...".format(len(bloques)))
 
     todos_segmentos = []
     todos_change_points = []
@@ -951,8 +904,7 @@ Probe ID: {}".format(measurement_id, probe_id))
     tipo_fusion = None
 
     for idx, bloque in enumerate(bloques):
-        print("
-  [BLOQUE {}/{}] ID: {}, Longitud: {} hops, Ciclos esperados: {} [{}]".format(
+        print("\n  [BLOQUE {}/{}] ID: {}, Longitud: {} hops, Ciclos esperados: {} [{}]".format(
             idx + 1, len(bloques), bloque['bloque_id'], bloque['longitud'],
             bloque['ciclos'], bloque.get('rol_camino', '')))
 
@@ -1039,8 +991,7 @@ Probe ID: {}".format(measurement_id, probe_id))
 
     rtts = [rtt for _, rtt, _ in serie_completa]
     referencias = calcular_referencias_por_ruta(rtts_por_longitud)
-    print("
-  - RTT de referencia por ruta (P25 de los ciclos con la misma clave: {}):".format(
+    print("\n  - RTT de referencia por ruta (P25 de los ciclos con la misma clave: {}):".format(
         args.clave_referencia))
     for lon in sorted(referencias):
         print("      {}{}: {:.2f} ms ({} ciclos)".format(
@@ -1067,8 +1018,7 @@ Probe ID: {}".format(measurement_id, probe_id))
         todos_change_points, todos_segmentos, args.output_dir,
         measurement_id, probe_id, tipo_fusion=tipo_fusion, cambios_ruta=cambios_ruta, referencias=referencias)
 
-    print("
-" + "=" * 70)
+    print("\n" + "=" * 70)
     print("EJECUCIÓN COMPLETADA EXITOSAMENTE")
     print("=" * 70)
     print("Resultados disponibles en: {}".format(args.output_dir))
