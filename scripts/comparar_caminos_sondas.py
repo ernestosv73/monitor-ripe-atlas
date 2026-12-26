@@ -199,8 +199,7 @@ def imprimir_tabla_sondas_cli(metadatos_sondas: list, msm_id: int, target_global
     Muestra al inicio de la ejecución el target evaluado y el detalle completo
     de las sondas: Probe ID, ASN (Traza), ASN v4, ASN v6, País y Owner/Titular.
     """
-    print("
-" + "=" * 122)
+    print("\n" + "=" * 122)
     print(f" DETALLE DE SONDAS EVALUADAS | MEASUREMENT ID: {msm_id} | TARGET IP: {target_global}")
     print("=" * 122)
     print(
@@ -382,8 +381,7 @@ def calcular_intersecciones_temporales(
 def imprimir_ranking_cli(
     df_ranking: pd.DataFrame, titulo: str, msm_id: int, target_global: str, total_sondas: int
 ):
-    print("
-" + "=" * 122)
+    print("\n" + "=" * 122)
     print(f" {titulo} | MSM ID: {msm_id} | TARGET: {target_global} | SONDAS: {total_sondas}")
     print("=" * 122)
 
@@ -482,8 +480,7 @@ def main():
         target_global,
         sondas_cargadas,
     )
-    print(f" [OK] CSV Upstream exportado en: {csv_upstream}
-")
+    print(f" [OK] CSV Upstream exportado en: {csv_upstream}\n")
 
 
 if __name__ == "__main__":
