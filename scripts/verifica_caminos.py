@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import sys
 from collections import Counter
@@ -12,10 +13,23 @@ def formatear_fecha(dt_str: str) -> str:
     return pd.to_datetime(dt_str).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def es_ip_valida(ip_str: str) -> bool:
+    """
+    Verifica si una cadena corresponde a una dirección IPv4 o IPv6 válida.
+    """
+    if not ip_str:
+        return False
+    try:
+        ipaddress.ip_address(str(ip_str).strip())
+        return True
+    except ValueError:
+        return False
+
+
 def extraer_target_info(data: dict, traceroutes_ord: list) -> tuple[str, str]:
     """
     Extrae la IP/Host del target desde la cabecera del JSON de Path Analysis
-    o, como respaldo, desde el último salto alcanzado en los traceroutes.
+    o, como respaldo, desde el último salto más frecuente en los traceroutes.
     """
     target_ip = (
         data.get("targetIp")
@@ -25,18 +39,55 @@ def extraer_target_info(data: dict, traceroutes_ord: list) -> tuple[str, str]:
     )
     target_name = data.get("targetName") or data.get("dst_name") or ""
 
-    if not target_ip:
+    if not es_ip_valida(target_ip):
+        ultimas_ips = []
         for tr in traceroutes_ord:
             path = tr.get("path", [])
             if path:
                 ultimo = path[-1]
-                if ultimo.get("ip") is not None and ultimo.get("rtt") is not None:
-                    target_ip = ultimo.get("ip")
-                    if not target_name and ultimo.get("hostname"):
-                        target_name = ultimo.get("hostname")
-                    break
+                ip_cand = ultimo.get("ip")
+                if es_ip_valida(ip_cand) and ultimo.get("rtt") is not None:
+                    ultimas_ips.append(ip_cand)
+        if ultimas_ips:
+            target_ip = Counter(ultimas_ips).most_common(1)[0][0]
 
     return (target_ip or "DESCONOCIDA"), target_name
+
+
+def verificar_alcance_target(path: list, target_ip: str) -> bool:
+    """
+    Verifica si el traceroute alcanzó efectivamente al destino:
+      1. Si target_ip es una IP válida: comprueba si algún salto (revisando desde el final)
+         coincide con la IP exacta del target o pertenece a su mismo prefijo (/48 IPv6 o /24 IPv4)
+         en caso de balanceo/anycast/respuesta de interfaz cercana en el destino.
+      2. Si target_ip no pudo resolverse como IP: exige al menos que el último salto tenga IP y RTT.
+    """
+    if not path:
+        return False
+
+    if not es_ip_valida(target_ip):
+        ultimo = path[-1]
+        return (ultimo.get("ip") is not None) and (ultimo.get("rtt") is not None)
+
+    target_obj = ipaddress.ip_address(str(target_ip).strip())
+    prefijo_len = 48 if target_obj.version == 6 else 24
+    red_target = ipaddress.ip_network(f"{target_obj}/{prefijo_len}", strict=False)
+
+    for salto in reversed(path):
+        ip_salto = salto.get("ip")
+        rtt_salto = salto.get("rtt")
+        if ip_salto is None or rtt_salto is None:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(str(ip_salto).strip())
+            if ip_obj == target_obj:
+                return True
+            if ip_obj.version == target_obj.version and ip_obj in red_target:
+                return True
+        except ValueError:
+            continue
+
+    return False
 
 
 def extraer_as_ixp_path(hops: list) -> str:
@@ -245,7 +296,6 @@ def imprimir_resumen_cli(
 
     target_str = f"{target_ip} ({target_name})" if target_name and target_name != target_ip else target_ip
 
-    # Mapa de rol por camino para mostrarlo también en el desglose de caminos únicos
     mapa_roles = {}
     if not df_bloques.empty:
         mapa_roles = dict(zip(df_bloques["camino"], df_bloques["rol_camino"]))
@@ -260,7 +310,6 @@ def imprimir_resumen_cli(
     print(f" Total de tramos   : {len(df_tramos)}  |  Total de bloques consolidados: {len(df_bloques)}")
     print("-" * 105)
 
-    # 1. Distribución por persistencia (Tramos)
     print(" DISTRIBUCIÓN DE TRAMOS POR PERSISTENCIA:")
     resumen_pers = (
         df_tramos.groupby("persistencia")
@@ -273,7 +322,6 @@ def imprimir_resumen_cli(
 
     print("-" * 105)
 
-    # 2. Desglose de tramos por camino único
     print(" CAMINOS ÚNICOS Y SUS TRAMOS:")
     orden_caminos = (
         df_tramos.groupby("as_ixp_path")["ciclos"]
@@ -305,7 +353,6 @@ def imprimir_resumen_cli(
 
     print("\n" + "-" * 105)
 
-    # 3. Resumen de Bloques Consolidados (Tramos sostenidos unidos)
     print(" BLOQUES CONSOLIDADOS (TRAMOS SOSTENIDOS UNIDOS DE IGUAL LONGITUD):")
     if df_bloques.empty:
         print("   (No se detectaron bloques sostenidos)")
@@ -320,7 +367,6 @@ def imprimir_resumen_cli(
 
     print("\n" + "-" * 105)
 
-    # 4. Control interno: Bloques consolidados target sin destino
     print(" BLOQUES CONSOLIDADOS TARGET SIN DESTINO (CORTES SOSTENIDOS DE ALCANCE):")
     if df_sin_destino.empty:
         print("   (No se detectaron cortes sostenidos sin destino)")
@@ -357,8 +403,7 @@ def verificar_caminos(ruta_json: str):
         if not path:
             continue
 
-        ultimo_salto = path[-1]
-        alcanzado = (ultimo_salto.get("ip") is not None) and (ultimo_salto.get("rtt") is not None)
+        alcanzado = verificar_alcance_target(path, target_ip)
         cantidad_saltos = len(path)
         as_path = extraer_as_ixp_path(path) if alcanzado else "NO_ALCANZADO"
 
