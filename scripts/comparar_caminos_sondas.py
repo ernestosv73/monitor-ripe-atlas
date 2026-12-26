@@ -12,7 +12,7 @@ def consultar_json_url(url: str, reintentos: int = 2, timeout: int = 10) -> dict
     fallos esporádicos de timeout o bloqueo en las APIs de RIPE.
     """
     headers = {
-        "User-Agent": "Mozilla/5.0 (RIPE-Atlas-Path-Analyzer/1.4)",
+        "User-Agent": "Mozilla/5.0 (RIPE-Atlas-Path-Analyzer/1.5)",
         "Accept": "application/json",
     }
     for intento in range(reintentos + 1):
@@ -93,6 +93,9 @@ def obtener_metadatos_sonda(probe_id: str, df_sonda: pd.DataFrame) -> dict:
 def normalizar_camino_sufijo(camino: str) -> str:
     """
     Nivel 2: Elimina el ASN de origen para comparar el camino troncal/IXP compartido.
+      - Si tiene exactamente 2 tokens (ej. 'AS_Origen -> AS_Destino') sin saltos ciegos,
+        indica peering BGP directo ('DIRECTO -> AS_Destino').
+      - Si contiene '[SALTOS_CIEGOS]', conserva explícitamente esa marca.
     """
     partes = [p.strip() for p in camino.split("->")]
     if not partes:
@@ -100,7 +103,7 @@ def normalizar_camino_sufijo(camino: str) -> str:
 
     primer_token = partes[0]
 
-    if primer_token.startswith("IXP:"):
+    if primer_token.startswith("IXP:") or primer_token == "[SALTOS_CIEGOS]":
         return " -> ".join(partes)
 
     if primer_token.startswith("AS"):
@@ -116,7 +119,9 @@ def normalizar_upstream_destino(camino: str) -> str:
     """
     Nivel 3: Extrae el punto de entrada / upstream inmediato hacia el destino
     (los últimos 2 tokens: '... -> AS_Upstream -> AS_Destino').
-    Si la ruta es directa desde el origen (2 tokens), conserva 'DIRECTO -> AS_Destino'.
+      - Si tiene 2 tokens reales ('AS_Origen -> AS_Destino'), conserva 'DIRECTO -> AS_Destino'.
+      - Si el penúltimo token es '[SALTOS_CIEGOS]', conserva '[SALTOS_CIEGOS] -> AS_Destino'
+        para distinguir enmascaramiento ICMP de peering BGP directo real.
     """
     partes = [p.strip() for p in camino.split("->")]
     if len(partes) == 2:
@@ -390,6 +395,9 @@ def imprimir_ranking_cli(
         print("=" * 122)
         return
 
+    tiene_directo = df_ranking["camino"].str.contains("DIRECTO ->", regex=False).any()
+    tiene_ciegos = df_ranking["camino"].str.contains("[SALTOS_CIEGOS]", regex=False).any()
+
     for _, r in df_ranking.iterrows():
         print(
             f" #{r['ranking']:<2} | Sondas ({r['cantidad_sondas']}/{total_sondas}): [{r['sondas_ids']}] "
@@ -402,6 +410,11 @@ def imprimir_ranking_cli(
         )
         print(f"      Camino  : {r['camino']}")
         print("-" * 122)
+
+    if tiene_directo:
+        print(" * Nota [DIRECTO]: Peering BGP directo comprobado entre AS de origen y destino (sin ASNs intermedios ni saltos '*').")
+    if tiene_ciegos:
+        print(" * Nota [SALTOS_CIEGOS]: Existen saltos intermedios sin respuesta ICMP ('*'); el upstream inmediato no es visible.")
 
 
 def main():
@@ -434,7 +447,6 @@ def main():
     df_all, metadatos_sondas, target_global = cargar_bloques_sondas(msm_id, probe_ids)
     sondas_cargadas = df_all["probe_id"].nunique()
 
-    # Mostrar tabla inicial de metadatos de las sondas y target IP
     imprimir_tabla_sondas_cli(metadatos_sondas, msm_id, target_global)
 
     # 1. Nivel 1: Comparativa por AS-IXP Path Completo (incluyendo ASN de origen)
