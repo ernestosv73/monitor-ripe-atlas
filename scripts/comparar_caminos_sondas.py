@@ -12,7 +12,7 @@ def consultar_json_url(url: str, reintentos: int = 2, timeout: int = 10) -> dict
     fallos esporádicos de timeout o bloqueo en las APIs de RIPE.
     """
     headers = {
-        "User-Agent": "Mozilla/5.0 (RIPE-Atlas-Path-Analyzer/1.3)",
+        "User-Agent": "Mozilla/5.0 (RIPE-Atlas-Path-Analyzer/1.4)",
         "Accept": "application/json",
     }
     for intento in range(reintentos + 1):
@@ -92,14 +92,7 @@ def obtener_metadatos_sonda(probe_id: str, df_sonda: pd.DataFrame) -> dict:
 
 def normalizar_camino_sufijo(camino: str) -> str:
     """
-    Normaliza el camino para comparar el tránsito/peering compartido hacia el destino:
-      1. Si el camino comienza con 'IXP:', NO recorta el primer token (un IXP nunca es
-         un AS de origen, es un punto de intercambio intermedio).
-      2. Si comienza con un 'AS...' y tiene más de 2 tokens (ej. 'AS27651 -> IXP:PIT Sant -> AS27678'),
-         elimina el AS de origen ('IXP:PIT Sant -> AS27678').
-      3. Si comienza con un 'AS...' y tiene exactamente 2 tokens (ej. 'AS14593 -> AS52234'),
-         indica peering directo sin intermediarios ('DIRECTO -> AS52234'), evitando mezclarlo
-         con rutas que sí pasan por un IXP o tránsito.
+    Nivel 2: Elimina el ASN de origen para comparar el camino troncal/IXP compartido.
     """
     partes = [p.strip() for p in camino.split("->")]
     if not partes:
@@ -107,17 +100,29 @@ def normalizar_camino_sufijo(camino: str) -> str:
 
     primer_token = partes[0]
 
-    # Nunca recortar si empieza con IXP:
     if primer_token.startswith("IXP:"):
         return " -> ".join(partes)
 
-    # Si empieza con un AS de origen:
     if primer_token.startswith("AS"):
         if len(partes) == 2:
             return f"DIRECTO -> {partes[1]}"
         elif len(partes) > 2:
             return " -> ".join(partes[1:])
 
+    return camino
+
+
+def normalizar_upstream_destino(camino: str) -> str:
+    """
+    Nivel 3: Extrae el punto de entrada / upstream inmediato hacia el destino
+    (los últimos 2 tokens: '... -> AS_Upstream -> AS_Destino').
+    Si la ruta es directa desde el origen (2 tokens), conserva 'DIRECTO -> AS_Destino'.
+    """
+    partes = [p.strip() for p in camino.split("->")]
+    if len(partes) == 2:
+        return f"DIRECTO -> {partes[1]}"
+    elif len(partes) > 2:
+        return " -> ".join(partes[-2:])
     return camino
 
 
@@ -179,6 +184,7 @@ def cargar_bloques_sondas(msm_id: int, probe_ids: list) -> tuple[pd.DataFrame, l
         df["dt_fin"] = pd.to_datetime(df["fin"])
         df["camino_exacto"] = df["camino"].astype(str).str.strip()
         df["camino_sin_origen"] = df["camino_exacto"].apply(normalizar_camino_sufijo)
+        df["upstream_destino"] = df["camino_exacto"].apply(normalizar_upstream_destino)
         frames.append(df)
 
     if not frames:
@@ -193,7 +199,8 @@ def imprimir_tabla_sondas_cli(metadatos_sondas: list, msm_id: int, target_global
     Muestra al inicio de la ejecución el target evaluado y el detalle completo
     de las sondas: Probe ID, ASN (Traza), ASN v4, ASN v6, País y Owner/Titular.
     """
-    print("\n" + "=" * 122)
+    print("
+" + "=" * 122)
     print(f" DETALLE DE SONDAS EVALUADAS | MEASUREMENT ID: {msm_id} | TARGET IP: {target_global}")
     print("=" * 122)
     print(
@@ -226,14 +233,29 @@ def resumir_roles_grupo(roles_sondas: list[str]) -> str:
 
 
 def calcular_intersecciones_temporales(
-    df_all: pd.DataFrame, col_camino: str, target_global: str, min_horas: float = 0.0
+    df_all: pd.DataFrame,
+    col_camino: str,
+    target_global: str,
+    min_horas: float = 0.0,
+    tolerancia_seg: int = 120,
 ) -> pd.DataFrame:
     """
-    Construye una línea de tiempo atómica (sweep-line) para detectar exactamente
-    qué sondas comparten el mismo camino en cada sub-ventana de tiempo continuo,
-    preservando el rol individual de cada sonda (PRINCIPAL vs ALTERNA).
+    Construye una línea de tiempo atómica (sweep-line) con tolerancia de desfase de reloj
+    entre sondas (default: 120s) para detectar exactamente qué sondas comparten el mismo
+    camino en cada sub-ventana de tiempo continuo, preservando el rol de cada sonda.
     """
-    puntos_tiempo = sorted(set(df_all["dt_inicio"]).union(set(df_all["dt_fin"])))
+    tol_delta = pd.Timedelta(seconds=tolerancia_seg)
+
+    puntos_brutos = sorted(set(df_all["dt_inicio"]).union(set(df_all["dt_fin"])))
+    if len(puntos_brutos) < 2:
+        return pd.DataFrame()
+
+    puntos_tiempo = [puntos_brutos[0]]
+    for pt in puntos_brutos[1:]:
+        if (pt - puntos_tiempo[-1]) > tol_delta:
+            puntos_tiempo.append(pt)
+        else:
+            puntos_tiempo[-1] = pt
 
     if len(puntos_tiempo) < 2:
         return pd.DataFrame()
@@ -248,7 +270,10 @@ def calcular_intersecciones_temporales(
         if duracion_h <= 0:
             continue
 
-        activos = df_all[(df_all["dt_inicio"] <= t_ini) & (df_all["dt_fin"] >= t_fin)]
+        activos = df_all[
+            (df_all["dt_inicio"] <= (t_ini + tol_delta))
+            & (df_all["dt_fin"] >= (t_fin - tol_delta))
+        ]
         if activos.empty:
             continue
 
@@ -266,14 +291,14 @@ def calcular_intersecciones_temporales(
             detalle_roles = [f"{pid} ({rol})" for pid, rol in zip(sondas_ids_list, roles_list)]
             tipo_coincidencia = resumir_roles_grupo(roles_list)
 
-            ciclos_estimados = 0
+            ciclos_sonda_acum = 0
             for _, row in grupo_ord.iterrows():
                 dur_bloque = (row["dt_fin"] - row["dt_inicio"]).total_seconds()
                 if dur_bloque > 0:
-                    fraccion = (t_fin - t_ini).total_seconds() / dur_bloque
-                    ciclos_estimados += round(row["ciclos"] * fraccion)
+                    fraccion = min(1.0, (t_fin - t_ini).total_seconds() / dur_bloque)
+                    ciclos_sonda_acum += round(row["ciclos"] * fraccion)
                 else:
-                    ciclos_estimados += int(row["ciclos"])
+                    ciclos_sonda_acum += int(row["ciclos"])
 
             segmentos_atomicos.append(
                 {
@@ -286,7 +311,7 @@ def calcular_intersecciones_temporales(
                     "dt_inicio": t_ini,
                     "dt_fin": t_fin,
                     "duracion_h": duracion_h,
-                    "ciclos_acumulados": ciclos_estimados,
+                    "ciclos_sonda_acum": ciclos_sonda_acum,
                 }
             )
 
@@ -309,12 +334,12 @@ def calcular_intersecciones_temporales(
                 row["camino"] == actual["camino"]
                 and row["sondas_ids"] == actual["sondas_ids"]
                 and row["roles_por_sonda"] == actual["roles_por_sonda"]
-                and abs((row["dt_inicio"] - actual["dt_fin"]).total_seconds()) <= 1.0
+                and abs((row["dt_inicio"] - actual["dt_fin"]).total_seconds()) <= tolerancia_seg
             )
             if es_mismo_grupo:
                 actual["dt_fin"] = row["dt_fin"]
                 actual["duracion_h"] += row["duracion_h"]
-                actual["ciclos_acumulados"] += row["ciclos_acumulados"]
+                actual["ciclos_sonda_acum"] += row["ciclos_sonda_acum"]
             else:
                 fusionados.append(actual)
                 actual = row.to_dict()
@@ -332,7 +357,7 @@ def calcular_intersecciones_temporales(
     df_res["duracion_h"] = df_res["duracion_h"].round(2)
 
     df_res = df_res.sort_values(
-        by=["cantidad_sondas", "duracion_h", "ciclos_acumulados"],
+        by=["cantidad_sondas", "duracion_h", "ciclos_sonda_acum"],
         ascending=[False, False, False],
     ).reset_index(drop=True)
 
@@ -348,7 +373,7 @@ def calcular_intersecciones_temporales(
         "inicio",
         "fin",
         "duracion_h",
-        "ciclos_acumulados",
+        "ciclos_sonda_acum",
         "camino",
     ]
     return df_res[columnas_finales]
@@ -357,7 +382,8 @@ def calcular_intersecciones_temporales(
 def imprimir_ranking_cli(
     df_ranking: pd.DataFrame, titulo: str, msm_id: int, target_global: str, total_sondas: int
 ):
-    print("\n" + "=" * 122)
+    print("
+" + "=" * 122)
     print(f" {titulo} | MSM ID: {msm_id} | TARGET: {target_global} | SONDAS: {total_sondas}")
     print("=" * 122)
 
@@ -374,7 +400,7 @@ def imprimir_ranking_cli(
         print(f"      Roles   : {r['roles_por_sonda']}")
         print(
             f"      Ventana : {r['inicio']} -> {r['fin']} "
-            f"({r['duracion_h']:>7.2f} h | ~{r['ciclos_acumulados']:>5} ciclos acum.)"
+            f"({r['duracion_h']:>7.2f} h | ~{r['ciclos_sonda_acum']:>5} ciclos-sonda)"
         )
         print(f"      Camino  : {r['camino']}")
         print("-" * 122)
@@ -396,6 +422,12 @@ def main():
         default=0.5,
         help="Duración mínima en horas de la ventana compartida para incluirla (default: 0.5h)",
     )
+    parser.add_argument(
+        "--tolerancia-seg",
+        type=int,
+        default=120,
+        help="Tolerancia en segundos para alinear ciclos asíncronos entre sondas (default: 120s)",
+    )
 
     args = parser.parse_args()
     msm_id = args.measurement
@@ -407,35 +439,51 @@ def main():
     # Mostrar tabla inicial de metadatos de las sondas y target IP
     imprimir_tabla_sondas_cli(metadatos_sondas, msm_id, target_global)
 
-    # 1. Comparativa por AS-IXP Path Completo (incluyendo ASN de origen)
+    # 1. Nivel 1: Comparativa por AS-IXP Path Completo (incluyendo ASN de origen)
     df_exacto = calcular_intersecciones_temporales(
-        df_all, "camino_exacto", target_global, args.min_horas
+        df_all, "camino_exacto", target_global, args.min_horas, args.tolerancia_seg
     )
     csv_exacto = f"comparativa_exacta_msm{msm_id}.csv"
     df_exacto.to_csv(csv_exacto, index=False, encoding="utf-8")
     imprimir_ranking_cli(
         df_exacto,
-        "RANKING DE COINCIDENCIAS EXACTAS (AS PATH COMPLETO)",
+        "NIVEL 1 - RANKING DE COINCIDENCIAS EXACTAS (AS PATH COMPLETO)",
         msm_id,
         target_global,
         sondas_cargadas,
     )
     print(f" [OK] CSV Exacto exportado en: {csv_exacto}")
 
-    # 2. Comparativa por Camino Troncal / Peering (excluyendo el primer ASN de origen)
+    # 2. Nivel 2: Comparativa por Camino Troncal / IXP (excluyendo el primer ASN de origen)
     df_troncal = calcular_intersecciones_temporales(
-        df_all, "camino_sin_origen", target_global, args.min_horas
+        df_all, "camino_sin_origen", target_global, args.min_horas, args.tolerancia_seg
     )
     csv_troncal = f"comparativa_troncal_msm{msm_id}.csv"
     df_troncal.to_csv(csv_troncal, index=False, encoding="utf-8")
     imprimir_ranking_cli(
         df_troncal,
-        "RANKING DE COINCIDENCIAS TRONCALES / IXP (SIN ASN DE ORIGEN)",
+        "NIVEL 2 - RANKING DE COINCIDENCIAS TRONCALES / IXP (SIN ASN DE ORIGEN)",
         msm_id,
         target_global,
         sondas_cargadas,
     )
-    print(f" [OK] CSV Troncal exportado en: {csv_troncal}\n")
+    print(f" [OK] CSV Troncal exportado en: {csv_troncal}")
+
+    # 3. Nivel 3: Comparativa por Upstream / Punto de Entrada al Destino (últimos 2 ASNs)
+    df_upstream = calcular_intersecciones_temporales(
+        df_all, "upstream_destino", target_global, args.min_horas, args.tolerancia_seg
+    )
+    csv_upstream = f"comparativa_upstream_msm{msm_id}.csv"
+    df_upstream.to_csv(csv_upstream, index=False, encoding="utf-8")
+    imprimir_ranking_cli(
+        df_upstream,
+        "NIVEL 3 - RANKING POR UPSTREAM / ENTRADA AL DESTINO (ÚLTIMOS 2 ASNs)",
+        msm_id,
+        target_global,
+        sondas_cargadas,
+    )
+    print(f" [OK] CSV Upstream exportado en: {csv_upstream}
+")
 
 
 if __name__ == "__main__":
