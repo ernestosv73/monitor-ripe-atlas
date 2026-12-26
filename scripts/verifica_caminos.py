@@ -89,14 +89,15 @@ def verificar_alcance_target(path: list, target_ip: str) -> bool:
     return False
 
 
-def extraer_as_ixp_path(hops: list) -> str:
+def extraer_as_ixp_path(hops: list) -> tuple[str, bool]:
     """
-    Construye el camino colapsado conservando ASNs e IXPs explícitos.
-    Si entre dos ASNs/IXPs conocidos existen saltos sin responder ('*' / ip=None),
-    inserta '[SALTOS_CIEGOS]' para no confundir enmascaramiento ICMP con peering directo.
+    Construye el camino colapsado conservando ASNs e IXPs explícitos (sin alterar
+    los tramos por saltos '*' intermedios), y devuelve además una bandera booleana
+    indicando si hubo saltos sin respuesta ('*') entre distintos ASNs/IXPs.
     """
     tokens = []
     hay_ciego_pendiente = False
+    enmascarado_entre_as = False
 
     for h in hops:
         asn = h.get("asn")
@@ -105,9 +106,8 @@ def extraer_as_ixp_path(hops: list) -> str:
 
         if asn is not None or ixp is not None:
             etiqueta = f"AS{asn}" if asn is not None else f"IXP:{ixp}"
-            if hay_ciego_pendiente and tokens:
-                if tokens[-1] != etiqueta:
-                    tokens.append("[SALTOS_CIEGOS]")
+            if hay_ciego_pendiente and tokens and tokens[-1] != etiqueta:
+                enmascarado_entre_as = True
             tokens.append(etiqueta)
             hay_ciego_pendiente = False
         else:
@@ -115,7 +115,8 @@ def extraer_as_ixp_path(hops: list) -> str:
                 hay_ciego_pendiente = True
 
     camino_colapsado = [clave for clave, _ in groupby(tokens)]
-    return " -> ".join(camino_colapsado) if camino_colapsado else "SIN_AS_RESOLUBLE"
+    path_str = " -> ".join(camino_colapsado) if camino_colapsado else "SIN_AS_RESOLUBLE"
+    return path_str, enmascarado_entre_as
 
 
 def clasificar_persistencia(ciclos: int, saltos: int, saltos_modales: int, alcanzado: bool) -> str:
@@ -191,6 +192,7 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
                     "ciclos": int(tramo["ciclos"]),
                     "tramos_sostenidos": 1,
                     "longitud": int(tramo["saltos"]),
+                    "tiene_saltos_ciegos": bool(tramo["tiene_saltos_ciegos"]),
                     "camino": tramo["as_ixp_path"],
                 }
             else:
@@ -201,6 +203,9 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
                     bloque_actual["fin"] = tramo["fin"]
                     bloque_actual["ciclos"] += int(tramo["ciclos"])
                     bloque_actual["tramos_sostenidos"] += 1
+                    bloque_actual["tiene_saltos_ciegos"] = (
+                        bloque_actual["tiene_saltos_ciegos"] or bool(tramo["tiene_saltos_ciegos"])
+                    )
                 else:
                     bloques.append(bloque_actual)
                     bloque_actual = {
@@ -209,6 +214,7 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
                         "ciclos": int(tramo["ciclos"]),
                         "tramos_sostenidos": 1,
                         "longitud": int(tramo["saltos"]),
+                        "tiene_saltos_ciegos": bool(tramo["tiene_saltos_ciegos"]),
                         "camino": tramo["as_ixp_path"],
                     }
         else:
@@ -229,6 +235,7 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
                 "ciclos",
                 "tramos_sostenidos",
                 "longitud",
+                "tiene_saltos_ciegos",
                 "rol_camino",
                 "camino",
             ]
@@ -251,6 +258,7 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
         "ciclos",
         "tramos_sostenidos",
         "longitud",
+        "tiene_saltos_ciegos",
         "rol_camino",
         "camino",
     ]
@@ -355,12 +363,13 @@ def imprimir_resumen_cli(
         print(f"    Total: {ciclos_path} ciclos ({pct_path:.2f}%) en {len(sub_df)} tramos")
 
         for _, row in sub_df.iterrows():
+            ciego_tag = " [SALTOS_CIEGOS]" if row["tiene_saltos_ciegos"] else ""
             print(
                 f"      - Tramo #{row['tramo_id']:<3} | "
                 f"{row['inicio']} -> {row['fin']} | "
                 f"{row['ciclos']:>4} ciclos | "
                 f"{row['saltos']:>2} hops | "
-                f"[{row['persistencia']}]"
+                f"[{row['persistencia']}]{ciego_tag}"
             )
 
     print("\n" + "-" * 105)
@@ -370,11 +379,12 @@ def imprimir_resumen_cli(
         print("   (No se detectaron bloques sostenidos)")
     else:
         for _, b in df_bloques.iterrows():
+            ciego_tag = " [SALTOS_CIEGOS]" if b["tiene_saltos_ciegos"] else ""
             print(
                 f"   [Bloque #{b['bloque_id']:<2}] {b['inicio']} -> {b['fin']} "
                 f"({b['duracion_h']:>6.2f} h | {b['ciclos']:>4} ciclos | "
                 f"{b['tramos_sostenidos']:>2} tramos | {b['longitud']:>2} hops) "
-                f"[{b['rol_camino']}] => {b['camino']}"
+                f"[{b['rol_camino']}] => {b['camino']}{ciego_tag}"
             )
 
     print("\n" + "-" * 105)
@@ -391,7 +401,6 @@ def imprimir_resumen_cli(
             )
 
     print("=" * 105)
-    print(" Nota: '[SALTOS_CIEGOS]' indica saltos intermedios sin respuesta ('*'), descartando peering directo.")
     print(f" [OK] CSV Tramos  : {ruta_tramos_csv}")
     print(f" [OK] CSV Bloques : {ruta_bloques_csv}\n")
 
@@ -418,7 +427,10 @@ def verificar_caminos(ruta_json: str):
 
         alcanzado = verificar_alcance_target(path, target_ip)
         cantidad_saltos = len(path)
-        as_path = extraer_as_ixp_path(path) if alcanzado else "NO_ALCANZADO"
+        if alcanzado:
+            as_path, tiene_ciegos = extraer_as_ixp_path(path)
+        else:
+            as_path, tiene_ciegos = "NO_ALCANZADO", False
 
         registros_ciclos.append(
             {
@@ -426,6 +438,7 @@ def verificar_caminos(ruta_json: str):
                 "timestamp": tr["timestamp"],
                 "alcanzado": alcanzado,
                 "as_ixp_path": as_path,
+                "tiene_saltos_ciegos": tiene_ciegos,
                 "saltos": cantidad_saltos,
             }
         )
@@ -438,6 +451,7 @@ def verificar_caminos(ruta_json: str):
     else:
         saltos_modales = Counter(df_ciclos["saltos"]).most_common(1)[0][0]
 
+    # El corte de tramo depende únicamente de alcance, as_ixp_path y saltos (nunca de tiene_saltos_ciegos)
     cambio_tramo = (
         (df_ciclos["alcanzado"] != df_ciclos["alcanzado"].shift())
         | (df_ciclos["as_ixp_path"] != df_ciclos["as_ixp_path"].shift())
@@ -451,6 +465,7 @@ def verificar_caminos(ruta_json: str):
         alcanzado = bool(grupo["alcanzado"].iloc[0])
         as_path = grupo["as_ixp_path"].iloc[0]
         saltos = int(grupo["saltos"].iloc[0])
+        tiene_ciegos = bool(grupo["tiene_saltos_ciegos"].any())
 
         persistencia = clasificar_persistencia(ciclos, saltos, saltos_modales, alcanzado)
 
@@ -465,6 +480,7 @@ def verificar_caminos(ruta_json: str):
                 "ciclos": ciclos,
                 "estado_alcance": "ALCANZADO" if alcanzado else "NO_ALCANZADO",
                 "as_ixp_path": as_path,
+                "tiene_saltos_ciegos": tiene_ciegos,
                 "saltos": saltos,
                 "saltos_modales": int(saltos_modales),
                 "persistencia": persistencia,
