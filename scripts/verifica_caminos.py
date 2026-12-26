@@ -58,8 +58,7 @@ def verificar_alcance_target(path: list, target_ip: str) -> bool:
     """
     Verifica si el traceroute alcanzó efectivamente al destino:
       1. Si target_ip es una IP válida: comprueba si algún salto (revisando desde el final)
-         coincide con la IP exacta del target o pertenece a su mismo prefijo (/48 IPv6 o /24 IPv4)
-         en caso de balanceo/anycast/respuesta de interfaz cercana en el destino.
+         coincide con la IP exacta del target o pertenece a su mismo prefijo (/48 IPv6 o /24 IPv4).
       2. Si target_ip no pudo resolverse como IP: exige al menos que el último salto tenga IP y RTT.
     """
     if not path:
@@ -93,14 +92,27 @@ def verificar_alcance_target(path: list, target_ip: str) -> bool:
 def extraer_as_ixp_path(hops: list) -> str:
     """
     Construye el camino colapsado conservando ASNs e IXPs explícitos.
-    Ignora saltos intermedios donde tanto 'asn' como 'ixp' son null.
+    Si entre dos ASNs/IXPs conocidos existen saltos sin responder ('*' / ip=None),
+    inserta '[SALTOS_CIEGOS]' para no confundir enmascaramiento ICMP con peering directo.
     """
     tokens = []
+    hay_ciego_pendiente = False
+
     for h in hops:
-        if h.get("asn") is not None:
-            tokens.append(f"AS{h['asn']}")
-        elif h.get("ixp") is not None:
-            tokens.append(f"IXP:{h['ixp']}")
+        asn = h.get("asn")
+        ixp = h.get("ixp")
+        ip = h.get("ip")
+
+        if asn is not None or ixp is not None:
+            etiqueta = f"AS{asn}" if asn is not None else f"IXP:{ixp}"
+            if hay_ciego_pendiente and tokens:
+                if tokens[-1] != etiqueta:
+                    tokens.append("[SALTOS_CIEGOS]")
+            tokens.append(etiqueta)
+            hay_ciego_pendiente = False
+        else:
+            if ip is None:
+                hay_ciego_pendiente = True
 
     camino_colapsado = [clave for clave, _ in groupby(tokens)]
     return " -> ".join(camino_colapsado) if camino_colapsado else "SIN_AS_RESOLUBLE"
@@ -379,6 +391,7 @@ def imprimir_resumen_cli(
             )
 
     print("=" * 105)
+    print(" Nota: '[SALTOS_CIEGOS]' indica saltos intermedios sin respuesta ('*'), descartando peering directo.")
     print(f" [OK] CSV Tramos  : {ruta_tramos_csv}")
     print(f" [OK] CSV Bloques : {ruta_bloques_csv}\n")
 
@@ -489,7 +502,7 @@ def verificar_caminos(ruta_json: str):
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Uso: python verificar_caminos.py <ruta_archivo.json>")
+        print("Uso: python verifica_caminos.py <ruta_archivo.json>")
         sys.exit(1)
 
     verificar_caminos(sys.argv[1])
