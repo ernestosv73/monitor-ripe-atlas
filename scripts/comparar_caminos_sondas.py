@@ -12,7 +12,7 @@ def consultar_json_url(url: str, reintentos: int = 2, timeout: int = 10) -> dict
     fallos esporádicos de timeout o bloqueo en las APIs de RIPE.
     """
     headers = {
-        "User-Agent": "Mozilla/5.0 (RIPE-Atlas-Path-Analyzer/1.5)",
+        "User-Agent": "Mozilla/5.0 (RIPE-Atlas-Path-Analyzer/1.6)",
         "Accept": "application/json",
     }
     for intento in range(reintentos + 1):
@@ -90,24 +90,27 @@ def obtener_metadatos_sonda(probe_id: str, df_sonda: pd.DataFrame) -> dict:
     return info
 
 
-def normalizar_camino_sufijo(camino: str) -> str:
+def normalizar_camino_sufijo(row: pd.Series) -> str:
     """
     Nivel 2: Elimina el ASN de origen para comparar el camino troncal/IXP compartido.
-      - Si tiene exactamente 2 tokens (ej. 'AS_Origen -> AS_Destino') sin saltos ciegos,
-        indica peering BGP directo ('DIRECTO -> AS_Destino').
-      - Si contiene '[SALTOS_CIEGOS]', conserva explícitamente esa marca.
+    Si la ruta tiene exactamente 2 tokens ('AS_Origen -> AS_Destino'), distingue si hubo
+    saltos ciegos ('[SALTOS_CIEGOS] -> AS_Destino') o peering real ('DIRECTO -> AS_Destino').
     """
+    camino = row["camino_exacto"]
+    tiene_ciegos = bool(row.get("tiene_saltos_ciegos", False))
     partes = [p.strip() for p in camino.split("->")]
     if not partes:
         return camino
 
     primer_token = partes[0]
 
-    if primer_token.startswith("IXP:") or primer_token == "[SALTOS_CIEGOS]":
+    if primer_token.startswith("IXP:"):
         return " -> ".join(partes)
 
     if primer_token.startswith("AS"):
         if len(partes) == 2:
+            if tiene_ciegos:
+                return f"[SALTOS_CIEGOS] -> {partes[1]}"
             return f"DIRECTO -> {partes[1]}"
         elif len(partes) > 2:
             return " -> ".join(partes[1:])
@@ -115,16 +118,18 @@ def normalizar_camino_sufijo(camino: str) -> str:
     return camino
 
 
-def normalizar_upstream_destino(camino: str) -> str:
+def normalizar_upstream_destino(row: pd.Series) -> str:
     """
     Nivel 3: Extrae el punto de entrada / upstream inmediato hacia el destino
     (los últimos 2 tokens: '... -> AS_Upstream -> AS_Destino').
-      - Si tiene 2 tokens reales ('AS_Origen -> AS_Destino'), conserva 'DIRECTO -> AS_Destino'.
-      - Si el penúltimo token es '[SALTOS_CIEGOS]', conserva '[SALTOS_CIEGOS] -> AS_Destino'
-        para distinguir enmascaramiento ICMP de peering BGP directo real.
+    Si la ruta tiene 2 tokens, distingue '[SALTOS_CIEGOS] -> AS_Destino' de 'DIRECTO -> AS_Destino'.
     """
+    camino = row["camino_exacto"]
+    tiene_ciegos = bool(row.get("tiene_saltos_ciegos", False))
     partes = [p.strip() for p in camino.split("->")]
     if len(partes) == 2:
+        if tiene_ciegos:
+            return f"[SALTOS_CIEGOS] -> {partes[1]}"
         return f"DIRECTO -> {partes[1]}"
     elif len(partes) > 2:
         return " -> ".join(partes[-2:])
@@ -178,6 +183,9 @@ def cargar_bloques_sondas(msm_id: int, probe_ids: list) -> tuple[pd.DataFrame, l
         else:
             df["target_ip"] = "DESCONOCIDA"
 
+        if "tiene_saltos_ciegos" not in df.columns:
+            df["tiene_saltos_ciegos"] = False
+
         if "rol_camino" not in df.columns:
             df["rol_camino"] = clasificar_rol_fallback(df)
 
@@ -188,8 +196,8 @@ def cargar_bloques_sondas(msm_id: int, probe_ids: list) -> tuple[pd.DataFrame, l
         df["dt_inicio"] = pd.to_datetime(df["inicio"])
         df["dt_fin"] = pd.to_datetime(df["fin"])
         df["camino_exacto"] = df["camino"].astype(str).str.strip()
-        df["camino_sin_origen"] = df["camino_exacto"].apply(normalizar_camino_sufijo)
-        df["upstream_destino"] = df["camino_exacto"].apply(normalizar_upstream_destino)
+        df["camino_sin_origen"] = df.apply(normalizar_camino_sufijo, axis=1)
+        df["upstream_destino"] = df.apply(normalizar_upstream_destino, axis=1)
         frames.append(df)
 
     if not frames:
