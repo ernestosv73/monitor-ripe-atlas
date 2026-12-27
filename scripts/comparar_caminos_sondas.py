@@ -448,6 +448,153 @@ def imprimir_ranking_cli(
     if tiene_ciegos:
         print(" * Nota [SALTOS_CIEGOS]: Existen saltos intermedios sin respuesta ICMP ('*'); el upstream inmediato no es visible.")
 
+def generar_reporte_hallazgos_txt(
+    df_exacto: pd.DataFrame,
+    df_troncal: pd.DataFrame,
+    df_upstream: pd.DataFrame,
+    metadatos_sondas: list,
+    msm_id: int,
+    target_global: str,
+    total_sondas: int,
+    tolerancia_seg: int,
+    min_horas: float,
+) -> str:
+    """
+    Genera un archivo de texto (.txt) con la interpretación automatizada de los
+    hallazgos principales en los Niveles 1, 2 y 3.
+    """
+    ruta_txt = f"hallazgos_msm{msm_id}.txt"
+    todas_sondas = sorted(
+        {m["probe_id"] for m in metadatos_sondas},
+        key=lambda x: int(x) if str(x).isdigit() else 0,
+    )
+    asns_origen_unicos = {m["asn_traza"] for m in metadatos_sondas if m["asn_traza"] != "-"}
+
+    lineas = [
+        "=" * 95,
+        f"INFORME DE HALLAZGOS PRINCIPALES | MEASUREMENT ID: {msm_id}",
+        "=" * 95,
+        f"Target evaluado       : {target_global}",
+        f"Sondas analizadas     : {total_sondas} ({', '.join(todas_sondas)})",
+        f"ASNs de origen únicos : {len(asns_origen_unicos)}",
+        f"Tolerancia alineación : {tolerancia_seg} s",
+        f"Ventana mínima        : {min_horas:.2f} h",
+        "",
+        "Resumen de sondas:",
+    ]
+    for m in metadatos_sondas:
+        lineas.append(
+            f"  - Probe {m['probe_id']} | {m['asn_traza']} ({m['pais']}) | {m['owner']}"
+        )
+
+    niveles = [
+        (
+            "NIVEL 1 - CAMINO EXACTO (AS-PATH COMPLETO)",
+            df_exacto,
+            (
+                "No se detectaron coincidencias exactas. Esto es esperable cuando todas las "
+                "sondas pertenecen a ASNs de origen distintos."
+                if len(asns_origen_unicos) == total_sondas and total_sondas > 1
+                else "No se detectaron coincidencias temporales exactas bajo el umbral configurado."
+            ),
+        ),
+        (
+            "NIVEL 2 - CAMINO TRONCAL / IXP (SIN ASN DE ORIGEN)",
+            df_troncal,
+            "No se detectaron caminos troncales ni IXPs compartidos entre 2 o más sondas.",
+        ),
+        (
+            "NIVEL 3 - UPSTREAM / ENTRADA AL DESTINO (ÚLTIMOS 2 ASNs)",
+            df_upstream,
+            "No se detectaron upstreams compartidos de entrada al destino.",
+        ),
+    ]
+
+    hubo_directo = False
+    hubo_ciegos = False
+
+    for titulo, df_n, msg_vacio in niveles:
+        lineas.extend(["", "=" * 95, titulo, "-" * 95])
+
+        if df_n.empty:
+            lineas.append(f"  * {msg_vacio}")
+            continue
+
+        if df_n["camino"].str.contains("DIRECTO ->", regex=False).any():
+            hubo_directo = True
+        if df_n["camino"].str.contains("[SALTOS_CIEGOS]", regex=False).any():
+            hubo_ciegos = True
+
+        max_sondas = int(df_n["cantidad_sondas"].max())
+        top_cobertura = df_n[df_n["cantidad_sondas"] == max_sondas].iloc[0]
+        sondas_top = {s.strip() for s in str(top_cobertura["sondas_ids"]).split(",")}
+        sondas_fuera = [p for p in todas_sondas if p not in sondas_top]
+
+        lineas.append(
+            f"  * Ventanas compartidas detectadas : {len(df_n)} "
+            f"(máxima cobertura: {max_sondas}/{total_sondas} sondas)"
+        )
+        lineas.append(
+            f"  * Coincidencia principal (#{int(top_cobertura['ranking'])})    : "
+            f"[{top_cobertura['sondas_ids']}] => {top_cobertura['tipo_coincidencia']}"
+        )
+        lineas.append(f"    Camino  : {top_cobertura['camino']}")
+        lineas.append(
+            f"    Ventana : {top_cobertura['inicio']} -> {top_cobertura['fin']} "
+            f"({top_cobertura['duracion_h']:.2f} h)"
+        )
+        if sondas_fuera:
+            lineas.append(
+                f"    Sondas fuera de esta cobertura: {', '.join(sondas_fuera)}"
+            )
+
+        lineas.append("  * Resumen por camino y tipo de coincidencia:")
+        resumen = (
+            df_n.groupby(["tipo_coincidencia", "camino"], as_index=False)
+            .agg(
+                ventanas=("ranking", "count"),
+                horas_totales=("duracion_h", "sum"),
+                max_sondas=("cantidad_sondas", "max"),
+            )
+            .sort_values(by=["horas_totales", "max_sondas"], ascending=[False, False])
+        )
+        for _, r in resumen.iterrows():
+            lineas.append(
+                f"    - [{r['tipo_coincidencia']}] {r['camino']} | "
+                f"{int(r['ventanas'])} ventana(s) | {r['horas_totales']:.2f} h acum. | "
+                f"hasta {int(r['max_sondas'])}/{total_sondas} sondas"
+            )
+
+        df_alt = df_n[df_n["tipo_coincidencia"] == "COINCIDENCIA_ALTERNA"]
+        if not df_alt.empty:
+            lineas.append("  * Eventos alternos destacados (hasta 5 más largos):")
+            for _, alt in df_alt.sort_values("duracion_h", ascending=False).head(5).iterrows():
+                etiqueta_est = " [ESTRUCTURAL]" if "ALTERNA_ESTRUCTURAL" in str(alt["roles_por_sonda"]) else ""
+                lineas.append(
+                    f"    - {alt['inicio']} -> {alt['fin']} ({alt['duracion_h']:.2f} h) | "
+                    f"{int(alt['cantidad_sondas'])}/{total_sondas} sondas [{alt['sondas_ids']}]"
+                    f"{etiqueta_est} => {alt['camino']}"
+                )
+
+    if hubo_directo or hubo_ciegos:
+        lineas.extend(["", "-" * 95, "NOTAS TÉCNICAS:"])
+        if hubo_directo:
+            lineas.append(
+                "  * [DIRECTO]: Peering BGP directo comprobado entre AS de origen y destino "
+                "(sin ASNs intermedios ni saltos '*')."
+            )
+        if hubo_ciegos:
+            lineas.append(
+                "  * [SALTOS_CIEGOS]: Existen saltos intermedios sin respuesta ICMP ('*'); "
+                "el upstream inmediato podría no ser visible."
+            )
+
+    lineas.append("=" * 95)
+
+    with open(ruta_txt, "w", encoding="utf-8") as f:
+        f.write("\n".join(lineas) + "\n")
+
+    return ruta_txt
 
 def main():
     parser = argparse.ArgumentParser(
@@ -533,7 +680,18 @@ def main():
         sondas_cargadas,
     )
     print(f" [OK] CSV Upstream exportado en: {csv_upstream}\n")
-
+    ruta_hallazgos = generar_reporte_hallazgos_txt(
+        df_exacto,
+        df_troncal,
+        df_upstream,
+        metadatos_sondas,
+        msm_id,
+        target_global,
+        sondas_cargadas,
+        args.tolerancia_seg,
+        args.min_horas,
+    )
+    print(f" [OK] Reporte de hallazgos TXT exportado en: {ruta_hallazgos}\n")
 
 if __name__ == "__main__":
     main()
