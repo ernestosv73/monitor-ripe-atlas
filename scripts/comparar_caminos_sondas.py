@@ -34,11 +34,15 @@ def obtener_metadatos_sonda(probe_id: str, df_sonda: pd.DataFrame) -> dict:
     consultando la API pública de RIPE Atlas y RIPEstat (con respaldo local del CSV).
     """
     asn_local = "-"
+    es_ipv6 = False
     if not df_sonda.empty:
         primer_camino = str(df_sonda["camino"].iloc[0])
         primer_token = primer_camino.split("->")[0].strip()
         if primer_token.startswith("AS"):
             asn_local = primer_token
+        if "target_ip" in df_sonda.columns:
+            t_ip = str(df_sonda["target_ip"].iloc[0])
+            es_ipv6 = ":" in t_ip
 
     info = {
         "probe_id": str(probe_id),
@@ -63,15 +67,18 @@ def obtener_metadatos_sonda(probe_id: str, df_sonda: pd.DataFrame) -> dict:
         info["asn_v6"] = f"AS{asn_v6}" if asn_v6 else "-"
         desc_sonda = (data_probe.get("description") or "").strip()
 
-    if info["asn_v6"] == "-" and asn_local.startswith("AS"):
+    # Inferir ASN faltante desde la traza según la familia IP del target
+    if es_ipv6 and info["asn_v6"] == "-" and asn_local.startswith("AS"):
         info["asn_v6"] = f"{asn_local}*"
+    elif not es_ipv6 and info["asn_v4"] == "-" and asn_local.startswith("AS"):
+        info["asn_v4"] = f"{asn_local}*"
 
     if asn_local.startswith("AS") and asn_local[2:].isdigit():
         asn_num_para_holder = asn_local[2:]
     elif info["asn_v6"].replace("*", "").startswith("AS"):
         asn_num_para_holder = info["asn_v6"].replace("*", "")[2:]
-    elif info["asn_v4"].startswith("AS"):
-        asn_num_para_holder = info["asn_v4"][2:]
+    elif info["asn_v4"].replace("*", "").startswith("AS"):
+        asn_num_para_holder = info["asn_v4"].replace("*", "")[2:]
 
     holder_oficial = None
     if asn_num_para_holder:
@@ -155,17 +162,32 @@ def clasificar_rol_fallback(df: pd.DataFrame) -> pd.Series:
     return df.apply(_rol, axis=1)
 
 
-def cargar_bloques_sondas(msm_id: int, probe_ids: list) -> tuple[pd.DataFrame, list, str]:
+def cargar_bloques_sondas(
+    msm_id: int, probe_ids: list, usar_sin_consolidar: bool = False
+) -> tuple[pd.DataFrame, list, str]:
     """
-    Lee los archivos bloques_longitud_msm<msm_id>_probe<probe_id>.csv indicados,
-    extrae target_ip, rol_camino y recopila los metadatos de cada sonda.
+    Lee preferentemente bloques_longitud_consolidado_msm<msm_id>_probe<probe_id>.csv
+    (con respaldo a bloques_longitud_msm<msm_id>_probe<probe_id>.csv).
     """
     frames = []
     metadatos_sondas = []
     targets_detectados = set()
 
     for pid in probe_ids:
-        archivo = f"bloques_longitud_msm{msm_id}_probe{pid}.csv"
+        archivo_cons = f"bloques_longitud_consolidado_msm{msm_id}_probe{pid}.csv"
+        archivo_base = f"bloques_longitud_msm{msm_id}_probe{pid}.csv"
+
+        if usar_sin_consolidar:
+            archivo = archivo_base
+        elif os.path.exists(archivo_cons):
+            archivo = archivo_cons
+        elif os.path.exists(archivo_base):
+            print(f"[INFO] Sonda {pid}: no se encontró consolidado; usando respaldo {archivo_base}")
+            archivo = archivo_base
+        else:
+            print(f"[ADVERTENCIA] No se encontró {archivo_cons} ni {archivo_base}. Se omitirá esta sonda.")
+            continue
+
         if not os.path.exists(archivo):
             print(f"[ADVERTENCIA] No se encontró el archivo: {archivo}. Se omitirá esta sonda.")
             continue
@@ -174,6 +196,8 @@ def cargar_bloques_sondas(msm_id: int, probe_ids: list) -> tuple[pd.DataFrame, l
         if df.empty:
             print(f"[ADVERTENCIA] El archivo {archivo} está vacío.")
             continue
+
+        print(f"[OK] Sonda {pid} cargada desde: {archivo} ({len(df)} bloques)")
 
         if "target_ip" in df.columns:
             t_vals = df["target_ip"].dropna().astype(str).unique()
@@ -201,7 +225,7 @@ def cargar_bloques_sondas(msm_id: int, probe_ids: list) -> tuple[pd.DataFrame, l
         frames.append(df)
 
     if not frames:
-        raise FileNotFoundError("No se pudo cargar ningún archivo válido de bloques_longitud.")
+        raise FileNotFoundError("No se pudo cargar ningún archivo válido de bloques.")
 
     target_global = ", ".join(sorted(targets_detectados)) if targets_detectados else "DESCONOCIDA"
     return pd.concat(frames, ignore_index=True), metadatos_sondas, target_global
@@ -448,11 +472,19 @@ def main():
         help="Tolerancia en segundos para alinear ciclos asíncronos entre sondas (default: 120s)",
     )
 
+    parser.add_argument(
+        "--usar-sin-consolidar",
+        action="store_true",
+        help="Forzar lectura de bloques_longitud_*.csv en lugar de bloques_longitud_consolidado_*.csv",
+    )
+    
     args = parser.parse_args()
     msm_id = args.measurement
     probe_ids = args.probes
 
-    df_all, metadatos_sondas, target_global = cargar_bloques_sondas(msm_id, probe_ids)
+    df_all, metadatos_sondas, target_global = cargar_bloques_sondas(
+        msm_id, probe_ids, args.usar_sin_consolidar
+    )
     sondas_cargadas = df_all["probe_id"].nunique()
 
     imprimir_tabla_sondas_cli(metadatos_sondas, msm_id, target_global)
