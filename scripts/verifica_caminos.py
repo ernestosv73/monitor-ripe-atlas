@@ -269,6 +269,103 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
     return df_bloques[columnas_ordenadas]
 
 
+def construir_bloques_consolidados(df_bloques: pd.DataFrame) -> pd.DataFrame:
+    """
+    Nivel adicional de consolidación: une bloques consecutivos de df_bloques
+    que comparten exactamente el mismo AS/IXP path, independientemente de que
+    varíe su cantidad de saltos IP (longitud).
+    """
+    columnas_salida = [
+        "bloque_consolidado_id",
+        "inicio",
+        "fin",
+        "duracion_h",
+        "ciclos",
+        "bloques_origen",
+        "tramos_sostenidos",
+        "longitudes_hops",
+        "min_hops",
+        "max_hops",
+        "tiene_saltos_ciegos",
+        "rol_camino",
+        "camino",
+    ]
+    if df_bloques.empty:
+        return pd.DataFrame(columns=columnas_salida)
+
+    consolidados = []
+    actual = None
+
+    for _, b in df_bloques.iterrows():
+        camino = b["camino"]
+        hop = int(b["longitud"])
+
+        if actual is None:
+            actual = {
+                "inicio": b["inicio"],
+                "fin": b["fin"],
+                "ciclos": int(b["ciclos"]),
+                "bloques_origen": 1,
+                "tramos_sostenidos": int(b["tramos_sostenidos"]),
+                "hops_set": {hop},
+                "tiene_saltos_ciegos": bool(b["tiene_saltos_ciegos"]),
+                "rol_camino": b["rol_camino"],
+                "camino": camino,
+            }
+        elif camino == actual["camino"]:
+            actual["fin"] = b["fin"]
+            actual["ciclos"] += int(b["ciclos"])
+            actual["bloques_origen"] += 1
+            actual["tramos_sostenidos"] += int(b["tramos_sostenidos"])
+            actual["hops_set"].add(hop)
+            actual["tiene_saltos_ciegos"] = (
+                actual["tiene_saltos_ciegos"] or bool(b["tiene_saltos_ciegos"])
+            )
+        else:
+            consolidados.append(actual)
+            actual = {
+                "inicio": b["inicio"],
+                "fin": b["fin"],
+                "ciclos": int(b["ciclos"]),
+                "bloques_origen": 1,
+                "tramos_sostenidos": int(b["tramos_sostenidos"]),
+                "hops_set": {hop},
+                "tiene_saltos_ciegos": bool(b["tiene_saltos_ciegos"]),
+                "rol_camino": b["rol_camino"],
+                "camino": camino,
+            }
+
+    if actual is not None:
+        consolidados.append(actual)
+
+    registros = []
+    for idx, item in enumerate(consolidados, start=1):
+        hops_ordenados = sorted(item["hops_set"])
+        dt_ini = pd.to_datetime(item["inicio"])
+        dt_fin = pd.to_datetime(item["fin"])
+        dur_h = round((dt_fin - dt_ini).total_seconds() / 3600.0, 2)
+
+        registros.append(
+            {
+                "bloque_consolidado_id": idx,
+                "inicio": item["inicio"],
+                "fin": item["fin"],
+                "duracion_h": dur_h,
+                "ciclos": item["ciclos"],
+                "bloques_origen": item["bloques_origen"],
+                "tramos_sostenidos": item["tramos_sostenidos"],
+                "longitudes_hops": ",".join(str(h) for h in hops_ordenados),
+                "min_hops": hops_ordenados[0],
+                "max_hops": hops_ordenados[-1],
+                "tiene_saltos_ciegos": item["tiene_saltos_ciegos"],
+                "rol_camino": item["rol_camino"],
+                "camino": item["camino"],
+            }
+        )
+
+    return pd.DataFrame(registros)[columnas_salida]
+
+
 def construir_bloques_sin_destino(df_tramos: pd.DataFrame) -> pd.DataFrame:
     """
     Construye bloques consolidados de periodos donde el target no fue alcanzado
@@ -301,6 +398,7 @@ def construir_bloques_sin_destino(df_tramos: pd.DataFrame) -> pd.DataFrame:
 def imprimir_resumen_cli(
     df_tramos: pd.DataFrame,
     df_bloques: pd.DataFrame,
+    df_bloques_cons: pd.DataFrame,
     df_sin_destino: pd.DataFrame,
     msm_id: int,
     probe_id: int,
@@ -309,6 +407,7 @@ def imprimir_resumen_cli(
     saltos_modales: int,
     ruta_tramos_csv: str,
     ruta_bloques_csv: str,
+    ruta_bloques_cons_csv: str,
 ):
     total_ciclos = df_tramos["ciclos"].sum()
     ciclos_ok = df_tramos[df_tramos["estado_alcance"] == "ALCANZADO"]["ciclos"].sum()
@@ -328,7 +427,11 @@ def imprimir_resumen_cli(
     print(f" Ventana analizada : {inicio_global}  -->  {fin_global}")
     print(f" Total de ciclos   : {total_ciclos} (Alcanzados: {ciclos_ok} [{pct_ok:.2f}%] | Fallidos: {ciclos_fail})")
     print(f" Saltos IP modales : {saltos_modales}")
-    print(f" Total de tramos   : {len(df_tramos)}  |  Total de bloques consolidados: {len(df_bloques)}")
+    print(
+        f" Total de tramos   : {len(df_tramos)}  |  "
+        f"Bloques por longitud: {len(df_bloques)}  |  "
+        f"Bloques consolidados AS-path: {len(df_bloques_cons)}"
+    )
     print("-" * 105)
 
     # 1. Distribución por persistencia (Tramos)
@@ -372,7 +475,7 @@ def imprimir_resumen_cli(
             )
     print("\n" + "-" * 105)
 
-    # 3. Resumen de Bloques Consolidados (Tramos sostenidos unidos)
+    # 3. Resumen de Bloques Consolidados por longitud (Tramos sostenidos unidos)
     print(" BLOQUES CONSOLIDADOS (TRAMOS SOSTENIDOS UNIDOS DE IGUAL LONGITUD):")
     if df_bloques.empty:
         print("   (No se detectaron bloques sostenidos)")
@@ -380,14 +483,30 @@ def imprimir_resumen_cli(
         for _, b in df_bloques.iterrows():
             ciego_tag = " [SALTOS_CIEGOS]" if b["tiene_saltos_ciegos"] else ""
             print(
-                f"   [Bloque #{b['bloque_id']:<2}] {b['inicio']} -> {b['fin']} "
+                f"   [Bloque #{b['bloque_id']:<3}] {b['inicio']} -> {b['fin']} "
                 f"({b['duracion_h']:>6.2f} h | {b['ciclos']:>4} ciclos | "
                 f"{b['tramos_sostenidos']:>2} tramos | {b['longitud']:>2} hops) "
                 f"[{b['rol_camino']}] => {b['camino']}{ciego_tag}"
             )
     print("\n" + "-" * 105)
 
-    # 4. Control interno: Bloques consolidados target sin destino
+    # 4. Resumen de Bloques Consolidados por AS-path (sin fragmentación por longitud)
+    print(" BLOQUES CONSOLIDADOS POR AS-PATH (BLOQUES CONSECUTIVOS DE IGUAL CAMINO):")
+    if df_bloques_cons.empty:
+        print("   (No se detectaron bloques consolidados por AS-path)")
+    else:
+        for _, bc in df_bloques_cons.iterrows():
+            ciego_tag = " [SALTOS_CIEGOS]" if bc["tiene_saltos_ciegos"] else ""
+            print(
+                f"   [Cons. #{bc['bloque_consolidado_id']:<2}] {bc['inicio']} -> {bc['fin']} "
+                f"({bc['duracion_h']:>7.2f} h | {bc['ciclos']:>4} ciclos | "
+                f"{bc['bloques_origen']:>2} bloq / {bc['tramos_sostenidos']:>2} tramos | "
+                f"hops: {bc['longitudes_hops']:<8}) "
+                f"[{bc['rol_camino']}] => {bc['camino']}{ciego_tag}"
+            )
+    print("\n" + "-" * 105)
+
+    # 5. Control interno: Bloques consolidados target sin destino
     print(" BLOQUES CONSOLIDADOS TARGET SIN DESTINO (CORTES SOSTENIDOS DE ALCANCE):")
     if df_sin_destino.empty:
         print("   (No se detectaron cortes sostenidos sin destino)")
@@ -400,8 +519,9 @@ def imprimir_resumen_cli(
             )
     print("=" * 105)
     print(" * [SALTOS_CIEGOS]: Indica saltos sin respuesta (*) en tránsito tras el primer ASN/IXP público.")
-    print(f" [OK] CSV Tramos  : {ruta_tramos_csv}")
-    print(f" [OK] CSV Bloques : {ruta_bloques_csv}\n")
+    print(f" [OK] CSV Tramos               : {ruta_tramos_csv}")
+    print(f" [OK] CSV Bloques              : {ruta_bloques_csv}")
+    print(f" [OK] CSV Bloques Consolidados : {ruta_bloques_cons_csv}\n")
 
 
 def verificar_caminos(ruta_json: str):
@@ -484,19 +604,26 @@ def verificar_caminos(ruta_json: str):
 
     df_tramos = pd.DataFrame(tramos)
     df_bloques = construir_bloques_longitud(df_tramos)
+    df_bloques_cons = construir_bloques_consolidados(df_bloques)
     df_sin_destino = construir_bloques_sin_destino(df_tramos)
 
     if not df_bloques.empty:
         df_bloques.insert(1, "target_ip", target_ip)
+    if not df_bloques_cons.empty:
+        df_bloques_cons.insert(1, "target_ip", target_ip)
 
     ruta_tramos_csv = f"tramos_msm{msm_id}_probe{probe_id}.csv"
     ruta_bloques_csv = f"bloques_longitud_msm{msm_id}_probe{probe_id}.csv"
+    ruta_bloques_cons_csv = f"bloques_longitud_consolidado_msm{msm_id}_probe{probe_id}.csv"
+
     df_tramos.to_csv(ruta_tramos_csv, index=False, encoding="utf-8")
     df_bloques.to_csv(ruta_bloques_csv, index=False, encoding="utf-8")
+    df_bloques_cons.to_csv(ruta_bloques_cons_csv, index=False, encoding="utf-8")
 
     imprimir_resumen_cli(
         df_tramos,
         df_bloques,
+        df_bloques_cons,
         df_sin_destino,
         msm_id,
         probe_id,
@@ -505,8 +632,9 @@ def verificar_caminos(ruta_json: str):
         saltos_modales,
         ruta_tramos_csv,
         ruta_bloques_csv,
+        ruta_bloques_cons_csv,
     )
-    return df_tramos, df_bloques, df_sin_destino
+    return df_tramos, df_bloques, df_bloques_cons, df_sin_destino
 
 
 if __name__ == "__main__":
