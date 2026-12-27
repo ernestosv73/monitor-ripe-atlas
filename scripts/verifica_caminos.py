@@ -1,8 +1,17 @@
+import argparse
 import json
 import sys
 from collections import Counter
 from itertools import groupby
+import numpy as np
 import pandas as pd
+
+# Un hop (posición) sin respuesta en al menos esta fracción de los ciclos alcanzados se
+# considera 'ciego estructural' (p. ej. un CPE/gateway que nunca responde) y no cuenta como ciego.
+UMBRAL_HOP_ESTRUCTURAL = 0.95
+MIN_CICLOS_ESTRUCTURAL = 20
+# Por debajo de esta cobertura de datos (ciclos registrados / esperados) se muestra el aviso en el CLI.
+UMBRAL_COBERTURA_AVISO = 0.95
 
 
 def formatear_fecha(dt_str: str) -> str:
@@ -93,7 +102,7 @@ def verificar_alcance_target(path: list, target_ip: str) -> bool:
     return bool(prefijo_target) and (prefijo_target == prefijo_final)
 
 
-def extraer_as_ixp_path(hops: list) -> tuple[str, bool]:
+def extraer_as_ixp_path(hops: list, hops_estructurales=frozenset()) -> tuple[str, bool]:
     """
     Construye el camino colapsado conservando ASNs e IXPs explícitos.
     Además devuelve un booleano 'tiene_saltos_ciegos' que indica si existieron
@@ -115,12 +124,70 @@ def extraer_as_ixp_path(hops: list) -> tuple[str, bool]:
         elif ixp is not None:
             tokens.append(f"IXP:{ixp}")
             primer_as_detectado = True
-        elif ip is None and primer_as_detectado:
+        elif ip is None and primer_as_detectado and h.get("hop") not in hops_estructurales:
+            # los hops ciegos estructurales (sin respuesta en casi todos los ciclos) no cuentan
             tiene_saltos_ciegos = True
 
     camino_colapsado = [clave for clave, _ in groupby(tokens)]
     path_str = " -> ".join(camino_colapsado) if camino_colapsado else "SIN_AS_RESOLUBLE"
     return path_str, tiene_saltos_ciegos
+
+
+def detectar_hops_estructurales(traceroutes_ord: list, target_ip: str) -> frozenset:
+    """
+    Posiciones de hop sin respuesta (ip=null) en >= UMBRAL_HOP_ESTRUCTURAL de los ciclos
+    que alcanzaron el target. Se calcula con los datos de la propia sonda.
+    """
+    alcanzados = [
+        tr["path"] for tr in traceroutes_ord
+        if tr.get("path") and verificar_alcance_target(tr["path"], target_ip)
+    ]
+    if len(alcanzados) < MIN_CICLOS_ESTRUCTURAL:
+        return frozenset()
+    nulos = Counter(h.get("hop") for path in alcanzados for h in path if h.get("ip") is None)
+    return frozenset(
+        hop for hop, n in nulos.items()
+        if hop is not None and n / len(alcanzados) >= UMBRAL_HOP_ESTRUCTURAL
+    )
+
+
+def estimar_intervalo_s(traceroutes_ord: list) -> int:
+    """
+    Intervalo entre ciclos (s): mediana de las diferencias de timestamp, redondeada al minuto.
+    """
+    ts = [tr["timestamp"] for tr in traceroutes_ord]
+    if len(ts) < 2:
+        return 1800
+    difs = np.diff(np.array(ts, dtype="int64")) / 1000.0
+    mediana = float(np.median(difs))
+    return max(int(round(mediana / 60.0)) * 60, 60) if mediana >= 30 else max(int(round(mediana)), 1)
+
+
+def agregar_cobertura(df, df_ciclos, intervalo_s, despues_de, con_registrados):
+    """
+    Agrega columnas de cobertura de datos para la ventana [inicio, fin] de cada fila:
+      ciclos_registrados (solo bloques): ciclos con traza dentro de la ventana, sean cuales sean
+      ciclos_esperados : round((fin - inicio) / intervalo) + 1
+      cobertura        : registrados / esperados (<= 1)
+    En tramos, los ciclos registrados coinciden con 'ciclos'.
+    """
+    nuevas = (["ciclos_registrados"] if con_registrados else []) + ["ciclos_esperados", "cobertura"]
+    pos = list(df.columns).index(despues_de) + 1
+    if df.empty:
+        for k, nombre in enumerate(nuevas):
+            df.insert(pos + k, nombre, pd.Series(dtype="float"))
+        return df
+    fechas = np.array(sorted(df_ciclos["datetime"]), dtype=str)
+    ini = df["inicio"].astype(str).to_numpy(dtype=str)
+    fin = df["fin"].astype(str).to_numpy(dtype=str)
+    reg = np.searchsorted(fechas, fin, side="right") - np.searchsorted(fechas, ini, side="left")
+    dur = (pd.to_datetime(df["fin"]) - pd.to_datetime(df["inicio"])).dt.total_seconds().to_numpy()
+    esp = np.maximum(np.rint(dur / intervalo_s).astype(int) + 1, reg)
+    cob = np.round(reg / esp, 4)
+    valores = ([reg] if con_registrados else []) + [esp, cob]
+    for k, (nombre, v) in enumerate(zip(nuevas, valores)):
+        df.insert(pos + k, nombre, v)
+    return df
 
 
 def clasificar_persistencia(ciclos: int, saltos: int, saltos_modales: int, alcanzado: bool) -> str:
@@ -407,6 +474,16 @@ def etiqueta_ciegos(ciclos_ciegos, ciclos) -> str:
     return f" [CIEGOS {ciclos_ciegos}/{ciclos} = {ciclos_ciegos / ciclos * 100:.2f}%]"
 
 
+def etiqueta_cobertura(registrados, esperados) -> str:
+    """
+    Aviso cuando la cobertura de datos de la ventana cae por debajo de UMBRAL_COBERTURA_AVISO.
+    """
+    registrados, esperados = int(registrados), int(esperados)
+    if esperados <= 0 or registrados / esperados >= UMBRAL_COBERTURA_AVISO:
+        return ""
+    return f" [COBERTURA {registrados}/{esperados} = {registrados / esperados * 100:.2f}%]"
+
+
 def imprimir_resumen_cli(
     df_tramos: pd.DataFrame,
     df_bloques: pd.DataFrame,
@@ -420,6 +497,9 @@ def imprimir_resumen_cli(
     ruta_tramos_csv: str,
     ruta_bloques_csv: str,
     ruta_bloques_cons_csv: str,
+    hops_estructurales=frozenset(),
+    intervalo_s=None,
+    cobertura_global=(0, 0),
 ):
     total_ciclos = df_tramos["ciclos"].sum()
     ciclos_ok = df_tramos[df_tramos["estado_alcance"] == "ALCANZADO"]["ciclos"].sum()
@@ -442,6 +522,16 @@ def imprimir_resumen_cli(
     ciclos_ciegos_tot = int(df_tramos["ciclos_ciegos"].sum())
     pct_ciegos = (ciclos_ciegos_tot / ciclos_ok * 100) if ciclos_ok > 0 else 0
     print(f" Ciclos con salto ciego : {ciclos_ciegos_tot} de {ciclos_ok} alcanzados ({pct_ciegos:.2f}%)")
+    estr_txt = ", ".join(str(h) for h in sorted(hops_estructurales)) if hops_estructurales else "ninguno"
+    print(
+        f" Hops ciegos estructurales : {estr_txt} "
+        f"(sin respuesta en >= {UMBRAL_HOP_ESTRUCTURAL * 100:.0f}% de los ciclos alcanzados; no cuentan como ciegos)"
+    )
+    reg_g, esp_g = cobertura_global
+    pct_cob = (reg_g / esp_g * 100) if esp_g > 0 else 0
+    print(
+        f" Intervalo estimado : {intervalo_s} s | Cobertura de datos : {reg_g} de {esp_g} ciclos esperados ({pct_cob:.2f}%)"
+    )
     print(
         f" Total de tramos   : {len(df_tramos)}  |  "
         f"Bloques por longitud: {len(df_bloques)}  |  "
@@ -481,12 +571,13 @@ def imprimir_resumen_cli(
         print(f"    Total: {ciclos_path} ciclos ({pct_path:.2f}%) en {len(sub_df)} tramos")
         for _, row in sub_df.iterrows():
             ciego_tag = etiqueta_ciegos(row["ciclos_ciegos"], row["ciclos"])
+            cob_tag = etiqueta_cobertura(row["ciclos"], row["ciclos_esperados"])
             print(
                 f"      - Tramo #{row['tramo_id']:<3} | "
                 f"{row['inicio']} -> {row['fin']} | "
                 f"{row['ciclos']:>4} ciclos | "
                 f"{row['saltos']:>2} hops | "
-                f"[{row['persistencia']}]{ciego_tag}"
+                f"[{row['persistencia']}]{ciego_tag}{cob_tag}"
             )
     print("\n" + "-" * 105)
 
@@ -497,11 +588,12 @@ def imprimir_resumen_cli(
     else:
         for _, b in df_bloques.iterrows():
             ciego_tag = etiqueta_ciegos(b["ciclos_ciegos"], b["ciclos"])
+            cob_tag = etiqueta_cobertura(b["ciclos_registrados"], b["ciclos_esperados"])
             print(
                 f"   [Bloque #{b['bloque_id']:<3}] {b['inicio']} -> {b['fin']} "
                 f"({b['duracion_h']:>6.2f} h | {b['ciclos']:>4} ciclos | "
                 f"{b['tramos_sostenidos']:>2} tramos | {b['longitud']:>2} hops) "
-                f"[{b['rol_camino']}] => {b['camino']}{ciego_tag}"
+                f"[{b['rol_camino']}] => {b['camino']}{ciego_tag}{cob_tag}"
             )
     print("\n" + "-" * 105)
 
@@ -512,12 +604,13 @@ def imprimir_resumen_cli(
     else:
         for _, bc in df_bloques_cons.iterrows():
             ciego_tag = etiqueta_ciegos(bc["ciclos_ciegos"], bc["ciclos"])
+            cob_tag = etiqueta_cobertura(bc["ciclos_registrados"], bc["ciclos_esperados"])
             print(
                 f"   [Cons. #{bc['bloque_consolidado_id']:<2}] {bc['inicio']} -> {bc['fin']} "
                 f"({bc['duracion_h']:>7.2f} h | {bc['ciclos']:>4} ciclos | "
                 f"{bc['bloques_origen']:>2} bloq / {bc['tramos_sostenidos']:>2} tramos | "
                 f"hops: {bc['longitudes_hops']:<8}) "
-                f"[{bc['rol_camino']}] => {bc['camino']}{ciego_tag}"
+                f"[{bc['rol_camino']}] => {bc['camino']}{ciego_tag}{cob_tag}"
             )
     print("\n" + "-" * 105)
 
@@ -533,13 +626,15 @@ def imprimir_resumen_cli(
                 f"{sd['saltos_observados']:>2} hops) => DESTINO: NO_ALCANZADO"
             )
     print("=" * 105)
-    print(" * [CIEGOS n/N = x%]: ciclos del tramo/bloque con algún salto sin respuesta (*) tras el primer ASN/IXP público.")
+    print(" * [CIEGOS n/N = x%]: ciclos del tramo/bloque con algún salto sin respuesta (*) tras el primer ASN/IXP público,")
+    print("   sin contar los hops ciegos estructurales.")
+    print(f" * [COBERTURA r/e = x%]: ciclos registrados / esperados en la ventana (se muestra si < {UMBRAL_COBERTURA_AVISO * 100:.0f}%).")
     print(f" [OK] CSV Tramos               : {ruta_tramos_csv}")
     print(f" [OK] CSV Bloques              : {ruta_bloques_csv}")
     print(f" [OK] CSV Bloques Consolidados : {ruta_bloques_cons_csv}\n")
 
 
-def verificar_caminos(ruta_json: str):
+def verificar_caminos(ruta_json: str, intervalo_s=None):
     with open(ruta_json, "r", encoding="utf-8") as f:
         data = json.load(f)
 
@@ -551,6 +646,9 @@ def verificar_caminos(ruta_json: str):
 
     traceroutes_ord = sorted(traceroutes, key=lambda x: x["timestamp"])
     target_ip, target_name = extraer_target_info(data, traceroutes_ord)
+    hops_estructurales = detectar_hops_estructurales(traceroutes_ord, target_ip)
+    if intervalo_s is None:
+        intervalo_s = estimar_intervalo_s(traceroutes_ord)
 
     registros_ciclos = []
     for tr in traceroutes_ord:
@@ -561,7 +659,7 @@ def verificar_caminos(ruta_json: str):
         alcanzado = verificar_alcance_target(path, target_ip)
         cantidad_saltos = len(path)
         if alcanzado:
-            as_path, tiene_saltos_ciegos = extraer_as_ixp_path(path)
+            as_path, tiene_saltos_ciegos = extraer_as_ixp_path(path, hops_estructurales)
         else:
             as_path, tiene_saltos_ciegos = "NO_ALCANZADO", False
 
@@ -615,13 +713,23 @@ def verificar_caminos(ruta_json: str):
                 "saltos": saltos,
                 "saltos_modales": int(saltos_modales),
                 "persistencia": persistencia,
+                "hops_ciegos_estructurales": ",".join(str(h) for h in sorted(hops_estructurales)),
             }
         )
 
     df_tramos = pd.DataFrame(tramos)
+    df_tramos = agregar_cobertura(df_tramos, df_ciclos, intervalo_s, "ciclos", False)
     df_bloques = construir_bloques_longitud(df_tramos)
+    df_bloques = agregar_cobertura(df_bloques, df_ciclos, intervalo_s, "frac_ciegos", True)
     df_bloques_cons = construir_bloques_consolidados(df_bloques)
+    df_bloques_cons = agregar_cobertura(df_bloques_cons, df_ciclos, intervalo_s, "frac_ciegos", True)
     df_sin_destino = construir_bloques_sin_destino(df_tramos)
+
+    reg_global = len(df_ciclos)
+    dur_global = (
+        pd.to_datetime(df_ciclos["datetime"].iloc[-1]) - pd.to_datetime(df_ciclos["datetime"].iloc[0])
+    ).total_seconds()
+    esp_global = max(int(round(dur_global / intervalo_s)) + 1, reg_global)
 
     if not df_bloques.empty:
         df_bloques.insert(1, "target_ip", target_ip)
@@ -649,12 +757,19 @@ def verificar_caminos(ruta_json: str):
         ruta_tramos_csv,
         ruta_bloques_csv,
         ruta_bloques_cons_csv,
+        hops_estructurales=hops_estructurales,
+        intervalo_s=intervalo_s,
+        cobertura_global=(reg_global, esp_global),
     )
     return df_tramos, df_bloques, df_bloques_cons, df_sin_destino
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Uso: python verifica_caminos.py <ruta_archivo.json>")
-        sys.exit(1)
-    verificar_caminos(sys.argv[1])
+    ap = argparse.ArgumentParser(description="Verificación de caminos AS/IXP a partir del JSON de Path Analysis.")
+    ap.add_argument("ruta_json", help="archivo .json exportado de Path Analysis")
+    ap.add_argument(
+        "--intervalo-s", type=int, default=None,
+        help="intervalo entre ciclos en segundos (por defecto se estima con la mediana de los timestamps)",
+    )
+    args = ap.parse_args()
+    verificar_caminos(args.ruta_json, args.intervalo_s)
