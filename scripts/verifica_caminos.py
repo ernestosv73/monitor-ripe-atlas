@@ -196,7 +196,7 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
                     "ciclos": int(tramo["ciclos"]),
                     "tramos_sostenidos": 1,
                     "longitud": int(tramo["saltos"]),
-                    "tiene_saltos_ciegos": bool(tramo["tiene_saltos_ciegos"]),
+                    "ciclos_ciegos": int(tramo["ciclos_ciegos"]),
                     "camino": tramo["as_ixp_path"],
                 }
             else:
@@ -207,9 +207,7 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
                     bloque_actual["fin"] = tramo["fin"]
                     bloque_actual["ciclos"] += int(tramo["ciclos"])
                     bloque_actual["tramos_sostenidos"] += 1
-                    bloque_actual["tiene_saltos_ciegos"] = (
-                        bloque_actual["tiene_saltos_ciegos"] or bool(tramo["tiene_saltos_ciegos"])
-                    )
+                    bloque_actual["ciclos_ciegos"] += int(tramo["ciclos_ciegos"])
                 else:
                     bloques.append(bloque_actual)
                     bloque_actual = {
@@ -218,7 +216,7 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
                         "ciclos": int(tramo["ciclos"]),
                         "tramos_sostenidos": 1,
                         "longitud": int(tramo["saltos"]),
-                        "tiene_saltos_ciegos": bool(tramo["tiene_saltos_ciegos"]),
+                        "ciclos_ciegos": int(tramo["ciclos_ciegos"]),
                         "camino": tramo["as_ixp_path"],
                     }
         else:
@@ -237,9 +235,10 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
                 "fin",
                 "duracion_h",
                 "ciclos",
+                "ciclos_ciegos",
+                "frac_ciegos",
                 "tramos_sostenidos",
                 "longitud",
-                "tiene_saltos_ciegos",
                 "rol_camino",
                 "camino",
             ]
@@ -251,6 +250,7 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
     dt_inicio = pd.to_datetime(df_bloques["inicio"])
     dt_fin = pd.to_datetime(df_bloques["fin"])
     df_bloques["duracion_h"] = ((dt_fin - dt_inicio).dt.total_seconds() / 3600.0).round(2)
+    df_bloques["frac_ciegos"] = (df_bloques["ciclos_ciegos"] / df_bloques["ciclos"]).round(4)
 
     df_bloques = clasificar_rol_caminos(df_bloques)
 
@@ -260,9 +260,10 @@ def construir_bloques_longitud(df_tramos: pd.DataFrame) -> pd.DataFrame:
         "fin",
         "duracion_h",
         "ciclos",
+        "ciclos_ciegos",
+        "frac_ciegos",
         "tramos_sostenidos",
         "longitud",
-        "tiene_saltos_ciegos",
         "rol_camino",
         "camino",
     ]
@@ -281,12 +282,13 @@ def construir_bloques_consolidados(df_bloques: pd.DataFrame) -> pd.DataFrame:
         "fin",
         "duracion_h",
         "ciclos",
+        "ciclos_ciegos",
+        "frac_ciegos",
         "bloques_origen",
         "tramos_sostenidos",
         "longitudes_hops",
         "min_hops",
         "max_hops",
-        "tiene_saltos_ciegos",
         "rol_camino",
         "camino",
     ]
@@ -308,7 +310,7 @@ def construir_bloques_consolidados(df_bloques: pd.DataFrame) -> pd.DataFrame:
                 "bloques_origen": 1,
                 "tramos_sostenidos": int(b["tramos_sostenidos"]),
                 "hops_set": {hop},
-                "tiene_saltos_ciegos": bool(b["tiene_saltos_ciegos"]),
+                "ciclos_ciegos": int(b["ciclos_ciegos"]),
                 "rol_camino": b["rol_camino"],
                 "camino": camino,
             }
@@ -318,9 +320,7 @@ def construir_bloques_consolidados(df_bloques: pd.DataFrame) -> pd.DataFrame:
             actual["bloques_origen"] += 1
             actual["tramos_sostenidos"] += int(b["tramos_sostenidos"])
             actual["hops_set"].add(hop)
-            actual["tiene_saltos_ciegos"] = (
-                actual["tiene_saltos_ciegos"] or bool(b["tiene_saltos_ciegos"])
-            )
+            actual["ciclos_ciegos"] += int(b["ciclos_ciegos"])
         else:
             consolidados.append(actual)
             actual = {
@@ -330,7 +330,7 @@ def construir_bloques_consolidados(df_bloques: pd.DataFrame) -> pd.DataFrame:
                 "bloques_origen": 1,
                 "tramos_sostenidos": int(b["tramos_sostenidos"]),
                 "hops_set": {hop},
-                "tiene_saltos_ciegos": bool(b["tiene_saltos_ciegos"]),
+                "ciclos_ciegos": int(b["ciclos_ciegos"]),
                 "rol_camino": b["rol_camino"],
                 "camino": camino,
             }
@@ -352,12 +352,13 @@ def construir_bloques_consolidados(df_bloques: pd.DataFrame) -> pd.DataFrame:
                 "fin": item["fin"],
                 "duracion_h": dur_h,
                 "ciclos": item["ciclos"],
+                "ciclos_ciegos": item["ciclos_ciegos"],
+                "frac_ciegos": round(item["ciclos_ciegos"] / item["ciclos"], 4),
                 "bloques_origen": item["bloques_origen"],
                 "tramos_sostenidos": item["tramos_sostenidos"],
                 "longitudes_hops": ",".join(str(h) for h in hops_ordenados),
                 "min_hops": hops_ordenados[0],
                 "max_hops": hops_ordenados[-1],
-                "tiene_saltos_ciegos": item["tiene_saltos_ciegos"],
                 "rol_camino": item["rol_camino"],
                 "camino": item["camino"],
             }
@@ -395,6 +396,17 @@ def construir_bloques_sin_destino(df_tramos: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(registros)
 
 
+def etiqueta_ciegos(ciclos_ciegos, ciclos) -> str:
+    """
+    Etiqueta con la fracción de ciclos que tuvieron algún salto sin respuesta (*)
+    en tránsito. Si ninguno, no se imprime nada.
+    """
+    ciclos_ciegos, ciclos = int(ciclos_ciegos), int(ciclos)
+    if ciclos_ciegos <= 0 or ciclos <= 0:
+        return ""
+    return f" [CIEGOS {ciclos_ciegos}/{ciclos} = {ciclos_ciegos / ciclos * 100:.2f}%]"
+
+
 def imprimir_resumen_cli(
     df_tramos: pd.DataFrame,
     df_bloques: pd.DataFrame,
@@ -427,6 +439,9 @@ def imprimir_resumen_cli(
     print(f" Ventana analizada : {inicio_global}  -->  {fin_global}")
     print(f" Total de ciclos   : {total_ciclos} (Alcanzados: {ciclos_ok} [{pct_ok:.2f}%] | Fallidos: {ciclos_fail})")
     print(f" Saltos IP modales : {saltos_modales}")
+    ciclos_ciegos_tot = int(df_tramos["ciclos_ciegos"].sum())
+    pct_ciegos = (ciclos_ciegos_tot / ciclos_ok * 100) if ciclos_ok > 0 else 0
+    print(f" Ciclos con salto ciego : {ciclos_ciegos_tot} de {ciclos_ok} alcanzados ({pct_ciegos:.2f}%)")
     print(
         f" Total de tramos   : {len(df_tramos)}  |  "
         f"Bloques por longitud: {len(df_bloques)}  |  "
@@ -465,7 +480,7 @@ def imprimir_resumen_cli(
             print(f"\n >> CAMINO [{rol_tag}]: {path}")
         print(f"    Total: {ciclos_path} ciclos ({pct_path:.2f}%) en {len(sub_df)} tramos")
         for _, row in sub_df.iterrows():
-            ciego_tag = " [SALTOS_CIEGOS]" if row["tiene_saltos_ciegos"] else ""
+            ciego_tag = etiqueta_ciegos(row["ciclos_ciegos"], row["ciclos"])
             print(
                 f"      - Tramo #{row['tramo_id']:<3} | "
                 f"{row['inicio']} -> {row['fin']} | "
@@ -481,7 +496,7 @@ def imprimir_resumen_cli(
         print("   (No se detectaron bloques sostenidos)")
     else:
         for _, b in df_bloques.iterrows():
-            ciego_tag = " [SALTOS_CIEGOS]" if b["tiene_saltos_ciegos"] else ""
+            ciego_tag = etiqueta_ciegos(b["ciclos_ciegos"], b["ciclos"])
             print(
                 f"   [Bloque #{b['bloque_id']:<3}] {b['inicio']} -> {b['fin']} "
                 f"({b['duracion_h']:>6.2f} h | {b['ciclos']:>4} ciclos | "
@@ -496,7 +511,7 @@ def imprimir_resumen_cli(
         print("   (No se detectaron bloques consolidados por AS-path)")
     else:
         for _, bc in df_bloques_cons.iterrows():
-            ciego_tag = " [SALTOS_CIEGOS]" if bc["tiene_saltos_ciegos"] else ""
+            ciego_tag = etiqueta_ciegos(bc["ciclos_ciegos"], bc["ciclos"])
             print(
                 f"   [Cons. #{bc['bloque_consolidado_id']:<2}] {bc['inicio']} -> {bc['fin']} "
                 f"({bc['duracion_h']:>7.2f} h | {bc['ciclos']:>4} ciclos | "
@@ -518,7 +533,7 @@ def imprimir_resumen_cli(
                 f"{sd['saltos_observados']:>2} hops) => DESTINO: NO_ALCANZADO"
             )
     print("=" * 105)
-    print(" * [SALTOS_CIEGOS]: Indica saltos sin respuesta (*) en tránsito tras el primer ASN/IXP público.")
+    print(" * [CIEGOS n/N = x%]: ciclos del tramo/bloque con algún salto sin respuesta (*) tras el primer ASN/IXP público.")
     print(f" [OK] CSV Tramos               : {ruta_tramos_csv}")
     print(f" [OK] CSV Bloques              : {ruta_bloques_csv}")
     print(f" [OK] CSV Bloques Consolidados : {ruta_bloques_cons_csv}\n")
@@ -581,7 +596,7 @@ def verificar_caminos(ruta_json: str):
         alcanzado = bool(grupo["alcanzado"].iloc[0])
         as_path = grupo["as_ixp_path"].iloc[0]
         saltos = int(grupo["saltos"].iloc[0])
-        ciegos_tramo = bool(grupo["tiene_saltos_ciegos"].any())
+        ciclos_ciegos = int(grupo["tiene_saltos_ciegos"].sum())
         persistencia = clasificar_persistencia(ciclos, saltos, saltos_modales, alcanzado)
 
         tramos.append(
@@ -595,7 +610,8 @@ def verificar_caminos(ruta_json: str):
                 "ciclos": ciclos,
                 "estado_alcance": "ALCANZADO" if alcanzado else "NO_ALCANZADO",
                 "as_ixp_path": as_path,
-                "tiene_saltos_ciegos": ciegos_tramo,
+                "ciclos_ciegos": ciclos_ciegos,
+                "frac_ciegos": round(ciclos_ciegos / ciclos, 4),
                 "saltos": saltos,
                 "saltos_modales": int(saltos_modales),
                 "persistencia": persistencia,
