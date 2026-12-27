@@ -105,28 +105,32 @@ def verificar_alcance_target(path: list, target_ip: str) -> bool:
 def extraer_as_ixp_path(hops: list, hops_estructurales=frozenset()) -> tuple[str, bool]:
     """
     Construye el camino colapsado conservando ASNs e IXPs explícitos.
-    Además devuelve un booleano 'tiene_saltos_ciegos' que indica si existieron
-    saltos sin respuesta (ip=null) DESPUÉS de haber detectado el primer ASN/IXP
-    público (evitando falsos positivos por timeouts en la red local/NAT del usuario).
+    Además devuelve 'tiene_saltos_ciegos': True si hubo al menos un tramo de hops sin respuesta
+    (ip=null) DESPUÉS del primer ASN/IXP y ENTRE DOS TOKENS DISTINTOS (p. ej. AS27901 -> ... -> IXP).
+    Un silencio rodeado por el mismo token (AS27901 -> * -> AS27901) no oculta ningún AS y no cuenta.
+    Un silencio sin token posterior (el camino termina ciego) sí cuenta, por no poder verificarse.
+    Los hops ciegos estructurales no cuentan.
     """
     tokens = []
     tiene_saltos_ciegos = False
-    primer_as_detectado = False
+    pendiente_ciego = False  # hubo silencio desde el último token
 
     for h in hops:
         asn = h.get("asn")
         ixp = h.get("ixp")
         ip = h.get("ip")
 
-        if asn is not None:
-            tokens.append(f"AS{asn}")
-            primer_as_detectado = True
-        elif ixp is not None:
-            tokens.append(f"IXP:{ixp}")
-            primer_as_detectado = True
-        elif ip is None and primer_as_detectado and h.get("hop") not in hops_estructurales:
-            # los hops ciegos estructurales (sin respuesta en casi todos los ciclos) no cuentan
-            tiene_saltos_ciegos = True
+        token = f"AS{asn}" if asn is not None else (f"IXP:{ixp}" if ixp is not None else None)
+        if token is not None:
+            if pendiente_ciego and tokens and tokens[-1] != token:
+                tiene_saltos_ciegos = True
+            pendiente_ciego = False
+            tokens.append(token)
+        elif ip is None and tokens and h.get("hop") not in hops_estructurales:
+            pendiente_ciego = True
+
+    if pendiente_ciego:
+        tiene_saltos_ciegos = True
 
     camino_colapsado = [clave for clave, _ in groupby(tokens)]
     path_str = " -> ".join(camino_colapsado) if camino_colapsado else "SIN_AS_RESOLUBLE"
@@ -626,8 +630,8 @@ def imprimir_resumen_cli(
                 f"{sd['saltos_observados']:>2} hops) => DESTINO: NO_ALCANZADO"
             )
     print("=" * 105)
-    print(" * [CIEGOS n/N = x%]: ciclos del tramo/bloque con algún salto sin respuesta (*) tras el primer ASN/IXP público,")
-    print("   sin contar los hops ciegos estructurales.")
+    print(" * [CIEGOS n/N = x%]: ciclos del tramo/bloque con algún salto sin respuesta (*) entre dos tokens")
+    print("   distintos (AS/IXP) tras el primer ASN/IXP; no cuentan los silencios dentro del mismo token ni los hops estructurales.")
     print(f" * [COBERTURA r/e = x%]: ciclos registrados / esperados en la ventana (se muestra si < {UMBRAL_COBERTURA_AVISO * 100:.0f}%).")
     print(f" [OK] CSV Tramos               : {ruta_tramos_csv}")
     print(f" [OK] CSV Bloques              : {ruta_bloques_csv}")
