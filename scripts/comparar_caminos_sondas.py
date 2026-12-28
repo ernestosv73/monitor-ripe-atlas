@@ -1100,7 +1100,7 @@ def _datos_nivel_visor(df_n, min_horas_visor: float = 0.0) -> dict:
     return {"ventanas": vent, "resumen": resumen}
 
 
-def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, df_troncal, df_upstream, df_ev, intervalo_s, min_horas_visor=0.0, owners=None, df_rtt=None) -> dict:
+def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, df_troncal, df_upstream, df_ev, intervalo_s, min_horas_visor=0.0, owners=None, df_rtt=None, factor_rtt=2.0, ref_rtt="mediana") -> dict:
     rtt_x = {}
     if df_rtt is not None and not df_rtt.empty:
         rtt_x = {(r["probe_id"], r["camino"]): float(r["veces_ref"]) for _, r in df_rtt[df_rtt["rtt_elevado"]].iterrows()}
@@ -1150,6 +1150,11 @@ def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, d
         "min_horas_visor": min_horas_visor, "eventos": eventos, "owners": owners or {},
         "origen_sondas": origen_sondas, "origen_pais": origen_pais,
         "repetidos": tokens_repetidos(df_pre),
+        "rtt": {"factor": factor_rtt, "ref": ref_rtt, "filas": [
+            {"p": r["probe_id"], "camino": r["camino"], "rol": r["rol_camino"], "rtt": float(r["rtt_mediano_ms"]),
+             "ref_ms": float(r["ref_rtt_ms"]), "ref": r["ref"], "x": float(r["veces_ref"]), "xp": float(r["veces_propio"]),
+             "prop_ms": float(r["rtt_principal_propio_ms"]), "h": float(r["horas"]), "ciclos": int(r["ciclos"])}
+            for _, r in (df_rtt[df_rtt["rtt_elevado"]] if df_rtt is not None and not df_rtt.empty else pd.DataFrame()).iterrows()]},
     }
 
 
@@ -1229,6 +1234,7 @@ button{font:inherit;padding:1px 8px;border:1px solid #b8c0cc;border-radius:4px;b
   <section id="sum" class="panel"><h2>Resumen (horas acumuladas por camino y cantidad de sondas)</h2>
    <div class="body"><div class="cols"><div id="c2"><h3>Nivel 2 · troncal / IXP</h3></div><div id="c3"><h3>Nivel 3 · upstream (últimos 2 tokens)</h3></div></div></div></section>
   <section id="evp" class="panel"><h2>Eventos simultáneos (≥ 2 sondas)</h2><div class="body" id="evs" style="padding:4px"></div></section>
+  <section id="rttp" class="panel"><h2 id="rtth">Caminos con RTT elevado</h2><div class="body" id="rtts" style="padding:4px"></div></section>
  </aside>
 </div>
 <div id="tip"></div>
@@ -1285,6 +1291,23 @@ D.eventos.forEach((e,i) => {
   evs.appendChild(d);
 });
 if(!D.eventos.length) evs.innerHTML='<div class="c">(no hay eventos con 2 o más sondas)</div>';
+
+// ---- caminos con RTT elevado
+(function(){
+  const R = D.rtt || {factor:2, ref:'mediana', filas:[]};
+  $('#rtth').textContent = `Caminos con RTT elevado (> ${R.factor} × ${R.ref==='min' ? 'RTT principal más bajo de las demás sondas' : 'mediana de los RTT principales de las demás sondas'})`;
+  const box = $('#rtts'); let last = null;
+  R.filas.forEach(r => {
+    if(r.p !== last){ last = r.p;
+      box.insertAdjacentHTML('beforeend', `<div class="c" style="margin:4px 0 2px"><b>Sonda ${esc(r.p)}</b> · referencia ${r.ref_ms} ms (${esc(r.ref)}) · RTT principal propio ${r.prop_ms} ms</div>`); }
+    const d = document.createElement('div'); d.className='it'; d.dataset.k='path:'+r.camino;
+    d.innerHTML = `<div class="h"><span class="t ${r.rol==='PRINCIPAL'?'PRINCIPAL':'ALTERNA'}">${esc(r.rol)}</span><b>${r.rtt} ms</b><span>×${r.x} ref · ×${r.xp} propio</span><span class="c">${r.h} h · ${r.ciclos} ciclos</span></div><div class="p">${esc(r.camino)}</div>`;
+    d.onclick = () => select({type:'path', p:r.camino});
+    box.appendChild(d);
+  });
+  if(!R.filas.length) box.innerHTML = '<div class="c">(ningún camino supera el umbral, o faltan datos de RTT: vuelva a ejecutar verifica_caminos.py)</div>';
+  else box.insertAdjacentHTML('beforeend', '<div class="c" style="margin-top:4px">RTT = mediana al destino en ciclos alcanzados; depende de la distancia de la sonda: es una marca para revisar. Clic = resaltar el camino.</div>');
+})();
 
 // ---- leyenda de caminos exactos
 paths.forEach(p => {
@@ -1644,7 +1667,7 @@ def main():
         tokens = {t for c in df_pre["camino_exacto"] for t in c.split(" -> ")}
         owners = obtener_owners_asn(sorted(tokens), not args.sin_api)
         datos = construir_datos_visor(msm_id, target_global, metadatos, df_pre, cortes_por_sonda,
-                                      niveles_df.get("troncal"), niveles_df.get("upstream"), df_ev, intervalo_s, args.min_horas_visor, owners, df_rtt)
+                                      niveles_df.get("troncal"), niveles_df.get("upstream"), df_ev, intervalo_s, args.min_horas_visor, owners, df_rtt, args.factor_rtt, args.ref_rtt)
         generar_visor_html(datos, ruta_html)
         print(f" [OK] Visor HTML generado en: {ruta_html}\n")
 
