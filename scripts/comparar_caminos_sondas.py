@@ -673,6 +673,33 @@ def identificar_sondas_destino(df_pre) -> dict:
     return {p: as_destino for p, d in orig.items() if max(d, key=d.get) == as_destino}
 
 
+def tokens_repetidos(df_pre) -> dict:
+    """AS/IXP que aparecen más de una vez dentro de un mismo camino exacto: {token: [probe_id, ...]}."""
+    rep = {}
+    for _, r in df_pre.iterrows():
+        toks = r["camino_exacto"].split(" -> ")
+        for t in {x for x in toks if toks.count(x) > 1}:
+            rep.setdefault(t, set()).add(str(r["probe_id"]))
+    orden = lambda x: int(x) if str(x).isdigit() else 0
+    return {t: sorted(p, key=orden) for t, p in rep.items()}
+
+
+def sugerir_gap_cortes(cortes, intervalo_s, gap_actual, candidato=4):
+    """
+    Cortes de una sonda separados por pocos ciclos alcanzados (<= candidato) que hoy quedan partidos.
+    Devuelve (cortes_actuales, cortes_con_candidato) o None si no cambia nada.
+    """
+    if len(cortes) < 2:
+        return None
+    cs = sorted(cortes, key=lambda c: c[0])
+    lim = (candidato + 1) * intervalo_s + 120
+    n = 1
+    for a, b in zip(cs, cs[1:]):
+        if (b[0] - a[1]).total_seconds() + intervalo_s > lim:
+            n += 1
+    return (len(cs), n) if n < len(cs) and candidato > gap_actual else None
+
+
 def calcular_cortes_simultaneos(cortes_por_sonda, tolerancia_seg, min_horas):
     tol = pd.Timedelta(seconds=tolerancia_seg)
     orden = lambda x: int(x) if str(x).isdigit() else 0
@@ -921,6 +948,7 @@ def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, d
         "sondas": sondas, "n2": _datos_nivel_visor(df_troncal, min_horas_visor), "n3": _datos_nivel_visor(df_upstream, min_horas_visor),
         "min_horas_visor": min_horas_visor, "eventos": eventos, "owners": owners or {},
         "origen_sondas": origen_sondas, "origen_pais": origen_pais,
+        "repetidos": tokens_repetidos(df_pre),
     }
 
 
@@ -990,6 +1018,7 @@ button{font:inherit;padding:1px 8px;border:1px solid #b8c0cc;border-radius:4px;b
    <svg id="tsvg" width="100%"></svg>
    <div class="sub">Grafo de caminos · grosor = horas acumuladas en la ventana visible · resaltado = coincidencia seleccionada</div>
    <svg id="gsvg" width="100%"></svg>
+   <div id="grep" class="sub" style="display:none;color:#b91c1c"></div>
    <div class="sub">Línea de tiempo por sonda</div>
    <svg id="svg" width="100%"></svg>
   </div>
@@ -1098,7 +1127,13 @@ const G=(()=>{
   D.sondas.forEach(s=>s.bloques.forEach(b=>{ const tk=b.ex.split(' -> '); orig.add(tk[0]); dest.add(tk[tk.length-1]);
     tk.forEach(t=>nodes[t]=1); for(let i=0;i<tk.length-1;i++) edges[tk[i]+'|'+tk[i+1]]=[tk[i],tk[i+1]]; }));
   const names=Object.keys(nodes), lay={}; names.forEach(n=>lay[n]=0);
-  for(let it=0;it<30;it++){ let ch=false; Object.values(edges).forEach(([a,b])=>{ if(lay[b]<lay[a]+1){lay[b]=lay[a]+1;ch=true;} }); if(!ch) break; }
+  // aristas de retroceso (cierran un ciclo): DFS desde los orígenes; solo se excluyen del cálculo de columnas
+  const adj={}; names.forEach(n=>adj[n]=[]); Object.values(edges).forEach(([a,b])=>adj[a].push(b));
+  const col={}, back=new Set();
+  const dfs=u=>{ col[u]=1; adj[u].forEach(v=>{ if(col[v]===1) back.add(u+'|'+v); else if(!col[v]) dfs(v); }); col[u]=2; };
+  [...orig, ...names].forEach(n=>{ if(!col[n]) dfs(n); });
+  const fwd=Object.entries(edges).filter(([k])=>!back.has(k)).map(e=>e[1]);
+  for(let it=0;it<=names.length;it++){ let ch=false; fwd.forEach(([a,b])=>{ if(lay[b]<lay[a]+1){lay[b]=lay[a]+1;ch=true;} }); if(!ch) break; }
   const maxL=Math.max(...names.map(n=>lay[n])); dest.forEach(n=>lay[n]=maxL);
   const layers=[]; for(let l=0;l<=maxL;l++) layers.push(names.filter(n=>lay[n]===l));
   const originOrder=probes.map(p=>D.sondas[rowOf[p]].bloques[0].ex.split(' -> ')[0]);
@@ -1107,7 +1142,7 @@ const G=(()=>{
   setPos();
   const nb={}; names.forEach(n=>nb[n]=[]); Object.values(edges).forEach(([a,b])=>{nb[a].push(b);nb[b].push(a);});
   for(let sw=0;sw<6;sw++){ for(let l=1;l<=maxL;l++){ const L=layers[l]; const bc={}; L.forEach(n=>{const v=nb[n].filter(m=>lay[m]!==lay[n]); bc[n]=v.length? v.reduce((s,m)=>s+pos[m],0)/v.length : pos[n];}); L.sort((a,b)=>bc[a]-bc[b]); setPos(); } }
-  return {nodes:names, edges, orig, dest, lay, maxL, pos, layers};
+  return {nodes:names, edges, orig, dest, lay, maxL, pos, layers, back};
 })();
 function edgeWeights(filterFn){ // horas por arista dentro de la vista, o bajo filtro
   const w={}; D.sondas.forEach(s=>s.bloques.forEach(b=>{ const a0=Math.max(b.t0,view[0]), a1=Math.min(b.t1,view[1]); if(a1<=a0) return;
@@ -1115,7 +1150,8 @@ function edgeWeights(filterFn){ // horas por arista dentro de la vista, o bajo f
     for(let i=0;i<tk.length-1;i++){ const k=tk[i]+'|'+tk[i+1]; w[k]=(w[k]||0)+f; } })); return w; }
 function renderGraph(W){
   const gs=$('#gsvg'), H=330, LMg=170, RMg=80, top=26, bot=14;
-  gs.setAttribute('height',H); gs.setAttribute('viewBox',`0 0 ${W} ${H}`);
+  const COLW=75; const W0=W; W=Math.max(W0, LMg+RMg+COLW*G.maxL);   // separación mínima entre columnas (si falta, el panel se desplaza)
+  gs.setAttribute('height',H); gs.setAttribute('viewBox',`0 0 ${W} ${H}`); gs.setAttribute('width', W>W0? W : '100%');
   const X=l=>LMg+(G.maxL? l/G.maxL:0.5)*(W-LMg-RMg), Y=n=>top+G.pos[n]*(H-top-bot);
   const base=edgeWeights(); const wmax=Math.max(1,...Object.values(base));
   // resaltados
@@ -1137,22 +1173,31 @@ function renderGraph(W){
     o+=`<path d="${path(a,b)}" fill="none" stroke="#64748b" stroke-opacity="${dim?.12:.38}" stroke-width="${sw(v,wmax)}" stroke-linecap="round"><title>${esc(a)} → ${esc(b)} · ${hours(v)}</title></path>`; });
   if(hl2) edgeKeys.forEach(k=>{ const v=hl2[k]; if(!v) return; const [a,b]=G.edges[k]; o+=`<path d="${path(a,b)}" fill="none" stroke="#7c3aed" stroke-opacity=".9" stroke-width="${sw(v,hmax)}" stroke-dasharray="7 4"><title>antes del evento: ${esc(a)} → ${esc(b)}</title></path>`; });
   if(hl) edgeKeys.forEach(k=>{ const v=hl[k]; if(!v) return; const [a,b]=G.edges[k]; o+=`<path d="${path(a,b)}" fill="none" stroke="#f59e0b" stroke-opacity=".92" stroke-width="${sw(v,hmax)}" stroke-linecap="round"><title>${esc(a)} → ${esc(b)} · ${hours(v)}</title></path>`; });
+  // columnas densas: etiquetas de intermedios a la derecha del nodo para que no se pisen
+  const denso={}; G.layers.forEach(L=>{ const ys=L.map(n=>Y(n)).sort((a,b)=>a-b); let m=1e9; for(let i=1;i<ys.length;i++) m=Math.min(m,ys[i]-ys[i-1]); L.forEach(n=>denso[n]=m<30); });
+  const rep=D.repetidos||{};
   G.nodes.forEach(n=>{ const x=X(G.lay[n]), y=Y(n), isO=G.orig.has(n), isD=G.dest.has(n), isI=n.startsWith('IXP');
     const tot=Object.keys(G.edges).filter(k=>k.startsWith(n+'|')||k.endsWith('|'+n)).reduce((s,k)=>s+(base[k]||0),0);
     const r=Math.min(isD?14:isO?11:5+8*Math.sqrt(tot/(2*wmax)),14), cc=D.origen_pais[n]||null, pr=D.origen_sondas[n]||[];
     const fill=isD?'#16a34a':isO?(cc?ccColor(cc):'#2563eb'):isI?'#7c3aed':'#64748b', prTxt=pr.join(', '), prS=prTxt.length>34?prTxt.slice(0,33)+'…':prTxt;
     const on=!(hl||hl2)||nodeHl.has(n), ow=D.owners[n]||'', owt=ow.length>30?ow.slice(0,29)+'…':ow;
     const tipTxt=`${n}${ow?' · '+ow:''}${cc?' · país de la sonda: '+(CN[cc]||cc):''}${pr.length?' · sondas de origen: '+prTxt:''}`;
-    o+=`<g><title>${esc(tipTxt)}</title><circle cx="${x}" cy="${y}" r="${r}" fill="${fill}" fill-opacity="${on?1:.25}" ${nodeHl.has(n)?'stroke="#f59e0b" stroke-width="3"':''}/>`+
+    o+=`<g><title>${esc(tipTxt)}</title><circle cx="${x}" cy="${y}" r="${r}" fill="${fill}" fill-opacity="${on?1:.25}" ${nodeHl.has(n)?'stroke="#f59e0b" stroke-width="3"':(rep[n]?'stroke="#dc2626" stroke-width="2" stroke-dasharray="3 2"':'')}/>`+
        (cc? `<text x="${x}" y="${y+3}" text-anchor="middle" font-size="8" font-weight="700" fill="#fff" fill-opacity="${on?1:.4}" pointer-events="none">${esc(cc)}</text>`:'');
     const op=on?1:.35;
     if(isO && !isD){ o+=(owt?`<text x="${x-r-6}" y="${y-9}" text-anchor="end" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+
                 `<text x="${x-r-6}" y="${y+2}" text-anchor="end" font-size="10.5" font-weight="700" fill="#1c2330" fill-opacity="${op}">${esc(n)}</text>`+
                 (prS?`<text x="${x-r-6}" y="${y+13}" text-anchor="end" font-size="9" font-weight="600" fill="#1d4ed8" fill-opacity="${op}">sonda${pr.length>1?'s':''}: ${esc(prS)}</text>`:'')+`</g>`; }
-    else { o+=`<text x="${x}" y="${y-r-4}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1c2330" fill-opacity="${op}">${esc(n)}</text>`+
-              (owt?`<text x="${x}" y="${y-r-15}" text-anchor="middle" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+
-              (isD&&prS?`<text x="${x}" y="${y+r+12}" text-anchor="middle" font-size="9" font-weight="600" fill="#1d4ed8" fill-opacity="${op}">origen de sonda${pr.length>1?'s':''}: ${esc(prS)}</text>`:'')+`</g>`; } });
+    else { const verOw=owt && (isD || nodeHl.has(n)), nm=esc(n)+(rep[n]?' ↺':'');
+      if(denso[n] && !isD){ o+=`<text x="${x+r+4}" y="${y+3}" text-anchor="start" font-size="10" font-weight="700" fill="#1c2330" fill-opacity="${op}">${nm}</text>`+
+              (verOw?`<text x="${x+r+4}" y="${y+14}" text-anchor="start" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+`</g>`; }
+      else o+=`<text x="${x}" y="${y-r-4}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1c2330" fill-opacity="${op}">${nm}</text>`+
+              (verOw?`<text x="${x}" y="${y-r-15}" text-anchor="middle" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+
+              (isD&&prS?`<text x="${x}" y="${y+r+12}" text-anchor="middle" font-size="9" font-weight="600" fill="#1d4ed8" fill-opacity="${op}">origen de sonda${pr.length>1?'s':''}: ${esc(prS)}</text>`:'')+(denso[n]&&!isD?'':`</g>`); } });
   gs.innerHTML=o;
+  const gr=$('#grep'); const rk=Object.keys(rep);
+  gr.style.display=rk.length?'block':'none';
+  gr.textContent=rk.length? '↺ AS repetido dentro de un mismo camino (posible loop o interfaz mapeada a dos AS; las aristas de vuelta se dibujan igual): '+rk.map(t=>t+' (sondas '+rep[t].join(', ')+')').join('; ') : '';
 }
 
 // ---- gráfico
@@ -1318,6 +1363,16 @@ def main():
 
     imprimir_tabla_sondas_cli(metadatos, msm_id, target_global)
     imprimir_resumen_sondas(df_pre, cortes_por_sonda, plegadas, intervalo_s)
+    for pid, cs in cortes_por_sonda.items():
+        sug = sugerir_gap_cortes(cs, intervalo_s, args.gap_corte_ciclos)
+        if sug:
+            print(f"[SUGERENCIA] Sonda {pid}: {sug[0]} cortes separados por <= 4 ciclos alcanzados; con --gap-corte-ciclos 4 "
+                  f"serían {sug[1]} (ventanas cortas de alcance entre cortes largos). Valor actual: {args.gap_corte_ciclos}.")
+    repetidos = tokens_repetidos(df_pre)
+    if repetidos:
+        print("[AVISO] AS/IXP repetido dentro de un mismo camino (loop o interfaz de interconexión mapeada a dos AS); "
+              "puede generar cambios aparentes entre variantes del camino: "
+              + "; ".join(f"{t} (sondas: {', '.join(p)})" for t, p in sorted(repetidos.items())))
 
     niveles = [
         ("exacta", "camino_exacto", "NIVEL 1 - RANKING DE COINCIDENCIAS EXACTAS (AS PATH COMPLETO)"),
