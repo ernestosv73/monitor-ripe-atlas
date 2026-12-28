@@ -294,7 +294,7 @@ def cargar_bloques_sondas(msm_id: int, probe_ids: list, usar_sin_consolidar: boo
     return frames, metadatos, target_global
 
 
-def cargar_cortes_sonda(msm_id: int, pid: str, intervalo_s: int, min_ciclos: int, gap_ciclos: int, max_saltos_local: int = 2) -> list:
+def cargar_cortes_sonda(msm_id: int, pid: str, intervalo_s: int, min_ciclos: int, gap_ciclos: int, max_saltos_local: int = 2, solo_breves: bool = False) -> list:
     """
     Cortes sin alcance de una sonda desde el CSV de tramos: tramos NO_ALCANZADO unidos cuando
     entre ellos hay a lo sumo 'gap_ciclos' ciclos alcanzados, con >= min_ciclos ciclos sin alcance.
@@ -304,7 +304,8 @@ def cargar_cortes_sonda(msm_id: int, pid: str, intervalo_s: int, min_ciclos: int
     """
     ruta = f"tramos_msm{msm_id}_probe{pid}.csv"
     if not os.path.exists(ruta):
-        print(f"[ADVERTENCIA] Sonda {pid}: no se encontró {ruta}; no se pueden calcular sus cortes sin alcance.")
+        if not solo_breves:
+            print(f"[ADVERTENCIA] Sonda {pid}: no se encontró {ruta}; no se pueden calcular sus cortes sin alcance.")
         return []
     t = pd.read_csv(ruta)
     t = t[t["estado_alcance"] == "NO_ALCANZADO"].copy()
@@ -320,13 +321,69 @@ def cargar_cortes_sonda(msm_id: int, pid: str, intervalo_s: int, min_ciclos: int
             runs[-1]["fin"] = r["dt_f"]
             runs[-1]["ciclos"] += int(r["ciclos"])
             runs[-1]["saltos"] = max(runs[-1]["saltos"], int(r["saltos"]))
+            runs[-1]["bucle"] += int(r.get("ciclos_bucle", 0) or 0)
         else:
-            runs.append({"inicio": r["dt_i"], "fin": r["dt_f"], "ciclos": int(r["ciclos"]), "saltos": int(r["saltos"])})
+            runs.append({"inicio": r["dt_i"], "fin": r["dt_f"], "ciclos": int(r["ciclos"]), "saltos": int(r["saltos"]),
+                         "bucle": int(r.get("ciclos_bucle", 0) or 0)})
     delta = pd.Timedelta(seconds=intervalo_s)
-    return [
-        (r["inicio"], r["fin"] + delta, r["ciclos"], "LOCAL" if r["saltos"] <= max_saltos_local else "RED", r["saltos"])
-        for r in runs if r["ciclos"] >= min_ciclos
-    ]
+    def tipo_corte(r):
+        if r["saltos"] <= max_saltos_local:
+            return "LOCAL"
+        return "BUCLE" if r["bucle"] >= 0.5 * r["ciclos"] else "RED"   # BUCLE: >= 50% de los ciclos rebotan entre <= 2 routers
+    sel = (lambda r: r["ciclos"] < min_ciclos) if solo_breves else (lambda r: r["ciclos"] >= min_ciclos)
+    return [(r["inicio"], r["fin"] + delta, r["ciclos"], tipo_corte(r), r["saltos"]) for r in runs if sel(r)]
+
+
+def cargar_huecos(msm_id: int, pid: str) -> list:
+    """Huecos de datos de una sonda [(inicio, fin)] desde huecos_msm<m>_probe<p>.csv (None si no existe)."""
+    ruta = f"huecos_msm{msm_id}_probe{pid}.csv"
+    if not os.path.exists(ruta):
+        return None
+    h = pd.read_csv(ruta)
+    return [(pd.Timestamp(a), pd.Timestamp(b)) for a, b in zip(h["inicio"], h["fin"])] if not h.empty else []
+
+
+def _segundos_sin_datos(huecos, t0, t1, intervalo_s) -> float:
+    """Segundos de [t0, t1] cubiertos por huecos de datos (un hueco empieza un intervalo después del último registro)."""
+    tot = 0.0
+    for a, b in huecos:
+        a2 = a + pd.Timedelta(seconds=intervalo_s)
+        lo, hi = max(a2, t0), min(b, t1)
+        if hi > lo:
+            tot += (hi - lo).total_seconds()
+    return tot
+
+
+def cortes_breves_simultaneos(cortes, breves, intervalo_s, tol_seg, min_sondas=3):
+    """
+    Cortes de red por debajo del mínimo (p. ej. 1-2 ciclos) que ocurren a la vez en varias sondas.
+    Agrupa por inicio cercano (<= 2 intervalos) los cortes no LOCAL, regulares y breves; cuenta también las sondas
+    que ya estaban sin alcance en ese instante. Informa los grupos con al menos un corte breve y >= min_sondas sondas.
+    """
+    ev = [(c[0], c[1], pid, c[2], c[3], True) for pid, cs in breves.items() for c in cs if c[3] != "LOCAL"]
+    ev += [(c[0], c[1], pid, c[2], c[3], False) for pid, cs in cortes.items() for c in cs if c[3] != "LOCAL"]
+    ev.sort(key=lambda e: e[0])
+    ventana = pd.Timedelta(seconds=2 * intervalo_s + tol_seg)
+    grupos, act = [], []
+    for e in ev:
+        if act and e[0] - act[0][0] <= ventana:
+            act.append(e)
+        else:
+            if act:
+                grupos.append(act)
+            act = [e]
+    if act:
+        grupos.append(act)
+    salida = []
+    for g in grupos:
+        if not any(e[5] for e in g):
+            continue
+        t0 = g[0][0]
+        en_g = {e[2] for e in g}
+        previos = sorted({pid for pid, cs in cortes.items() if pid not in en_g and any(c[0] < t0 < c[1] and c[3] != "LOCAL" for c in cs)})
+        if len(en_g) + len(previos) >= min_sondas:
+            salida.append({"inicio": t0, "fin": max(e[1] for e in g), "en_grupo": sorted(g, key=lambda e: e[2]), "previos": previos})
+    return salida
 
 
 # ----------------------------------------------------------------------------------------------
@@ -384,14 +441,33 @@ def plegar_alternas_ciegas(df: pd.DataFrame, intervalo_s: int):
     toks_p, hops_p = tokens_camino(camino_p), int(fila_p["min_hops"])
     plegadas = []
     df = df.copy()
+    # caminos de la sonda con hops constantes, para el plegado de IXP transparente (contra cualquier otro camino de la sonda)
+    base = {}
+    for c, g in df.groupby("camino"):
+        base[c] = (tokens_camino(c), int(g["min_hops"].min()), int(g["max_hops"].max()), g["rol_camino"].iloc[0])
     for i, r in df.iterrows():
-        if r["rol_camino"] == "PRINCIPAL" or r["camino"] == camino_p:
+        if r["camino"] == camino_p:
             continue
-        if (
-            _es_subsecuencia_propia(tokens_camino(r["camino"]), toks_p)
-            and int(r["min_hops"]) == int(r["max_hops"]) == hops_p
-            and float(r["frac_ciegos"]) >= 0.5
-        ):
+        toks_r = tokens_camino(r["camino"])
+        hops_r_const = int(r["min_hops"]) == int(r["max_hops"])
+        # IXP transparente: la alterna es OTRO camino de la sonda con UN token IXP interior de más y los mismos hops
+        # (un hop que a veces responde con la IP del IXP): no es una ruta distinta
+        destino = None
+        if hops_r_const:
+            for c2, (t2, h2a, h2b, rol2) in base.items():
+                if c2 != r["camino"] and h2a <= int(r["min_hops"]) <= h2b and any(
+                        t.startswith("IXP:") and 0 < k < len(toks_r) - 1 and toks_r[:k] + toks_r[k + 1:] == t2
+                        for k, t in enumerate(toks_r)):
+                    destino = (c2, rol2)
+                    break
+        if destino:
+            plegadas.append((r["probe_id"], r["inicio"], r["fin"], int(r["ciclos"]), r["camino"]))
+            df.loc[i, ["camino", "rol_camino", "plegado"]] = [destino[0], destino[1], True]
+            continue
+        if r["rol_camino"] == "PRINCIPAL":
+            continue
+        if (_es_subsecuencia_propia(toks_r, toks_p) and hops_r_const and int(r["min_hops"]) == hops_p
+                and float(r["frac_ciegos"]) >= 0.5):
             plegadas.append((r["probe_id"], r["inicio"], r["fin"], int(r["ciclos"]), r["camino"]))
             df.loc[i, ["camino", "rol_camino", "plegado"]] = [camino_p, "PRINCIPAL", True]
     if plegadas:
@@ -449,7 +525,7 @@ def _puntos_agrupados(puntos, tol):
     return out
 
 
-def calcular_intersecciones_temporales(df_all, col_camino, target_global, min_horas, tolerancia_seg, intervalo_s, rangos=None):
+def calcular_intersecciones_temporales(df_all, col_camino, target_global, min_horas, tolerancia_seg, intervalo_s, rangos=None, huecos=None):
     tol = pd.Timedelta(seconds=tolerancia_seg)
     pts = _puntos_agrupados(list(df_all["dt_inicio"]) + list(df_all["dt_fin_ef"]), tol)
     if len(pts) < 2:
@@ -474,6 +550,11 @@ def calcular_intersecciones_temporales(df_all, col_camino, target_global, min_ho
             if len(g) < 2:
                 continue
             ids, roles = g["probe_id"].tolist(), g["rol_camino"].astype(str).tolist()
+            dur_s = (t_fin - t_ini).total_seconds()
+            perd = {}
+            for _, rr in g.iterrows():   # segundos sin datos de cada sonda dentro del segmento (huecos reales, o cobertura del bloque)
+                hq = (huecos or {}).get(rr["probe_id"])
+                perd[rr["probe_id"]] = _segundos_sin_datos(hq, t_ini, t_fin, intervalo_s) if hq is not None else (1 - float(rr["cobertura"])) * dur_s
             segmentos.append({
                 "target_ip": target_global,
                 "camino": camino,
@@ -486,7 +567,8 @@ def calcular_intersecciones_temporales(df_all, col_camino, target_global, min_ho
                 "dt_fin": t_fin,
                 "duracion_h": dur_h,
                 "ciclos_sonda_acum": len(g) * int(round(dur_h * 3600 / intervalo_s)),
-                "cobertura_min": float(g["cobertura"].min()),
+                "cobertura_min": 1.0,
+                "_perd": perd,
             })
     if not segmentos:
         return pd.DataFrame()
@@ -505,7 +587,7 @@ def calcular_intersecciones_temporales(df_all, col_camino, target_global, min_ho
             act["dt_fin"] = r["dt_fin"]
             act["duracion_h"] += r["duracion_h"]
             act["ciclos_sonda_acum"] += r["ciclos_sonda_acum"]
-            act["cobertura_min"] = min(act["cobertura_min"], r["cobertura_min"])
+            act["_perd"] = {k: act["_perd"][k] + r["_perd"][k] for k in act["_perd"]}
         else:
             if act is not None:
                 fus.append(act)
@@ -514,6 +596,9 @@ def calcular_intersecciones_temporales(df_all, col_camino, target_global, min_ho
         fus.append(act)
 
     df_res = pd.DataFrame(fus)
+    df_res["cobertura_min"] = [
+        max(0.0, 1 - max(p.values()) / max(d * 3600, 1)) for p, d in zip(df_res["_perd"], df_res["duracion_h"])
+    ]   # cobertura real de la ventana = la de la sonda con más huecos dentro de ella
     df_res = df_res[df_res["duracion_h"] >= min_horas].copy()
     if df_res.empty:
         return pd.DataFrame()
@@ -867,7 +952,8 @@ def imprimir_cortes_cli(df_c, cortes_por_sonda, intervalo_s, msm_id):
             print(f"   {pid:<8}: {c0.strftime('%Y-%m-%d %H:%M:%S')} -> {c1.strftime('%Y-%m-%d %H:%M:%S')} "
                   f"({c} ciclos sin alcance | {tipo} | hasta {saltos} hops)")
     print(" * LOCAL: ningún traceroute del corte pasó de --max-saltos-local hops (falla de la sonda o de su red local);")
-    print("   RED: los traceroutes salen de la red local y se pierden en el camino.")
+    print("   RED: los traceroutes salen de la red local y se pierden en el camino;")
+    print("   BUCLE: como RED, pero la traza rebota entre <= 2 routers hasta agotar el TTL (bucle de ruteo).")
     print(LINEA)
 
 
@@ -1334,7 +1420,7 @@ def main():
     frames, metadatos, target_global = cargar_bloques_sondas(msm_id, probe_ids, args.usar_sin_consolidar, not args.sin_api)
 
     # 1) alternas que son silencios del principal -> se pliegan; 2) cortes; 3) fin efectivo (+1 ciclo)
-    plegadas, pre, partes, cortes_por_sonda = [], [], [], {}
+    plegadas, pre, partes, cortes_por_sonda, breves_por_sonda, huecos_por_sonda = [], [], [], {}, {}, {}
     delta = pd.Timedelta(seconds=intervalo_s)
     for df in frames:
         pid = df["probe_id"].iloc[0]
@@ -1348,6 +1434,11 @@ def main():
         pre.append(df)
         cortes = cargar_cortes_sonda(msm_id, pid, intervalo_s, args.min_ciclos_corte, args.gap_corte_ciclos, args.max_saltos_local)
         cortes_por_sonda[pid] = cortes
+        breves_por_sonda[pid] = cargar_cortes_sonda(msm_id, pid, intervalo_s, args.min_ciclos_corte, args.gap_corte_ciclos, args.max_saltos_local, solo_breves=True)
+        huecos_por_sonda[pid] = cargar_huecos(msm_id, pid)
+        if huecos_por_sonda[pid] is None:
+            print(f"[INFO] Sonda {pid}: no se encontró huecos_msm{msm_id}_probe{pid}.csv (ejecute verifica_caminos.py nuevamente); "
+                  "la cobertura de las ventanas usa la del bloque.")
         partes.append(restar_cortes(df, cortes))
     df_pre = pd.concat(pre, ignore_index=True)      # bloques completos (para eventos y resumen)
     df_all = pd.concat(partes, ignore_index=True)   # bloques sin los cortes (para ventanas)
@@ -1382,7 +1473,7 @@ def main():
     niveles_df = {}
     for nombre, col, titulo in niveles:
         df_n = calcular_intersecciones_temporales(
-            df_all, col, target_global, args.min_horas, args.tolerancia_seg, intervalo_s, rangos)
+            df_all, col, target_global, args.min_horas, args.tolerancia_seg, intervalo_s, rangos, huecos_por_sonda)
         niveles_df[nombre] = df_n
         ruta = f"comparativa_{nombre}_msm{msm_id}.csv"
         df_n.to_csv(ruta, index=False, encoding="utf-8")
@@ -1403,6 +1494,21 @@ def main():
     df_c.to_csv(ruta_c, index=False, encoding="utf-8")
     imprimir_cortes_cli(df_c, cortes_por_sonda, intervalo_s, msm_id)
     print(f" [OK] CSV cortes exportado en: {ruta_c}\n")
+    cb = cortes_breves_simultaneos({p: c for p, c in cortes_por_sonda.items() if p not in sondas_destino},
+                                   {p: c for p, c in breves_por_sonda.items() if p not in sondas_destino},
+                                   intervalo_s, args.tolerancia_seg)
+    if cb:
+        print(LINEA)
+        print(f" CORTES BREVES SIMULTÁNEOS (por debajo de {args.min_ciclos_corte} ciclos, en >= 3 sondas a la vez) | MSM ID: {msm_id}")
+        print(LINEA)
+        for g in cb:
+            print(f" {g['inicio']} -> {g['fin']}")
+            for c0, c1, pid, ciclos, tipo, breve in g["en_grupo"]:
+                print(f"    {pid:<8}: {ciclos} ciclo(s) sin alcance | {tipo} | {'BREVE (no cuenta como corte)' if breve else 'corte'}")
+            if g["previos"]:
+                print(f"    ya sin alcance en ese instante: {', '.join(g['previos'])}")
+        print(" * Estos cortes cortos no figuran en las ventanas ni en los eventos: no atribuya 'sin cambio' a una sonda que aparece aquí.")
+        print(LINEA)
 
     if not args.sin_html:
         ruta_html = args.html or f"visor_comparativa_msm{msm_id}.html"
@@ -1424,6 +1530,9 @@ def main():
     print("  * Eventos recurrentes (R#): mismas sondas y mismo par de caminos N2 repetidos; en el CSV de eventos van en la columna 'recurrente'.")
     if sondas_destino:
         print(f"  * Sondas de referencia (origen = AS del destino) excluidas de ventanas y eventos: {', '.join(sorted(sondas_destino))}.")
+    print("  * Cobertura de ventana: se calcula con los huecos reales de datos de cada sonda (huecos_*.csv de verifica_caminos.py).")
+    print("  * Cortes tipo BUCLE: >= 50% de los ciclos del corte llegan a >= 30 hops rebotando entre <= 2 direcciones (bucle de ruteo).")
+    print("  * Una alterna que es el principal con un token IXP interior de más (mismos hops) se pliega al principal (IXP transparente).")
     print("  * Los eventos de pocos ciclos (transitorios) no están en los bloques y no se muestran aquí.")
 
 
