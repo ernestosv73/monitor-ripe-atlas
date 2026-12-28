@@ -818,12 +818,254 @@ def calcular_huecos(df_ciclos: pd.DataFrame, intervalo_s: int) -> pd.DataFrame:
     return pd.DataFrame(filas, columns=["inicio", "fin", "ciclos_faltantes"])
 
 
-def verificar_caminos(ruta_json: str, intervalo_s=None):
+# ----------------------------------------------------------------------------------------------
+# Visor HTML por sonda: traza completa (hop por hop) de cada camino, para validar lo que reporta la comparativa
+# ----------------------------------------------------------------------------------------------
+PLANTILLA_VISOR_SONDA = r'''<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><title>__TITULO__</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:13px/1.35 system-ui,Segoe UI,Roboto,sans-serif;color:#1d2733;background:#f3f5f8}
+header{background:#1f2d3d;color:#fff;padding:8px 14px;display:flex;gap:18px;align-items:baseline;flex-wrap:wrap}
+header h1{margin:0;font-size:16px}header span{font-size:12px;opacity:.85}
+.panel{background:#fff;border:1px solid #d5d9e0;border-radius:6px;margin:8px;overflow:hidden}
+.panel>h2{margin:0;padding:5px 10px;font-size:12px;letter-spacing:.04em;text-transform:uppercase;background:#eef1f5;border-bottom:1px solid #d5d9e0;color:#3a4658;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.panel .body{padding:6px 8px;overflow:auto}
+.grid{display:grid;grid-template-columns:minmax(380px,2fr) 3fr;gap:0 0;align-items:start}
+button,select{font:12px system-ui;padding:2px 8px;border:1px solid #9aa5b5;border-radius:4px;background:#fff;cursor:pointer}
+table{border-collapse:collapse;width:100%;font-size:12px}
+th{background:#fafbfc;text-align:left;padding:3px 6px;border-bottom:1px solid #d5d9e0;color:#566;position:sticky;top:0}
+td{padding:2px 6px;border-bottom:1px solid #eef0f3;vertical-align:top}
+tr.clk{cursor:pointer}tr.clk:hover td{background:#f3f7ff}tr.sel td{background:#fff3c4}
+tr.cambio td{border-top:2px solid #94a3b8}
+.chip{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.c{color:#667}.mono{font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
+.tag{display:inline-block;padding:0 5px;border-radius:8px;background:#e8ecf2;font-size:10px;margin-left:3px}
+.tag.loop{background:#fbd5d5;color:#8b1a1a}.tag.est{background:#e6dcf5}.tag.red{background:#fde0d0}.tag.loc{background:#e5e7eb}
+.silent{color:#b45309}.muerte td{background:#fdecec}
+#tip{position:fixed;pointer-events:none;background:#111c;color:#fff;padding:3px 7px;border-radius:4px;font-size:11px;display:none;white-space:pre;z-index:9}
+.note{font-size:11px;color:#667;margin:4px 0}
+</style></head><body>
+<header><h1 id="h1"></h1><span id="h2"></span></header>
+<div class="panel"><h2><span>Línea de tiempo (arrastre para acercar · clic = inspeccionar ciclo)</span><span><button id="b-full">ventana completa</button> <button id="b-in">+</button> <button id="b-out">−</button></span></h2>
+ <div class="body"><svg id="tl" width="100%" height="236"></svg><div class="note" id="tlnote"></div></div></div>
+<div class="grid"><div>
+ <div class="panel"><h2>Caminos (AS/IXP) — clic para ver sus hops</h2><div class="body" id="paths"></div></div>
+ <div class="panel"><h2>Bloques consolidados (los de la comparativa)</h2><div class="body" id="blocks"></div></div>
+ <div class="panel"><h2>Cortes sin alcance</h2><div class="body" id="cuts"></div></div>
+</div><div>
+ <div class="panel"><h2><span id="hh">Hops del camino</span><span id="hsel"></span></h2><div class="body" id="hops"></div></div>
+ <div class="panel"><h2 id="ih">Ciclo inspeccionado</h2><div class="body" id="insp"><div class="c">Haga clic en la línea de tiempo.</div></div></div>
+</div></div>
+<div id="tip"></div>
+<script>
+const D = __DATA__;
+const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt=t=>new Date(t*1000).toISOString().replace('T',' ').slice(0,16), fmts=t=>new Date(t*1000).toISOString().replace('T',' ').slice(0,19);
+const med=a=>{ if(!a.length) return null; const b=[...a].sort((x,y)=>x-y), m=b.length>>1; return b.length%2?b[m]:(b[m-1]+b[m])/2; };
+const pct=x=>x===0?'0%':(x<.0005?'<0.1%':(x*100).toFixed(x>=.995?0:1)+'%');
+const C=D.ciclos, IP=D.ipinfo, CAM=D.caminos, itv=D.intervalo_s;
+// campos de ciclo: 0 t, 1 camino canónico (-1 sin alcance), 2 camino original, 3 hops, 4 flags (1 bucle, 2 ciego), 5 rtt destino, 6 ips, 7 rtts
+const T0=C[0][0], T1=C[C.length-1][0]+itv;
+let view=[T0,T1], selPath=null, selCycle=null, selSaltos=null;
+const tok=i=>{ const x=IP[i]; if(!x) return ''; return x[1]?('AS'+x[1]):(x[2]?('IXP:'+x[2]):''); };
+// ---- estadísticas por camino
+const ps={}; C.forEach((c,i)=>{ if(c[1]<0) return; const o=ps[c[1]]||(ps[c[1]]={id:c[1],n:0,first:c[0],last:c[0],rtt:[],hmin:1e9,hmax:0,merged:0,ciegos:0});
+  o.n++; o.last=c[0]; o.hmin=Math.min(o.hmin,c[3]); o.hmax=Math.max(o.hmax,c[3]); if(c[5]!=null) o.rtt.push(c[5]); if(c[2]!==c[1]) o.merged++; if(c[4]&2) o.ciegos++; });
+const plist=Object.values(ps).sort((a,b)=>b.n-a.n); plist.forEach((p,k)=>{ p.k=k; p.color=`hsl(${(k*137.5)%360|0},60%,${[50,60,42][k%3]}%)`; p.rtts=med(p.rtt); });
+const pcol={}; plist.forEach(p=>pcol[p.id]=p.color);
+if(selPath===null && plist.length) selPath=plist[0].id;
+// ---- segmentos y cortes
+const segs=[]; const cuts=[];
+for(let i=0;i<C.length;){ const c=C[i]; let j=i;
+  if(c[1]<0){ while(j+1<C.length && C[j+1][1]<0 && C[j+1][0]-C[j][0]<=1.5*itv) j++;
+    let mh=0,lp=0,death={}; for(let k=i;k<=j;k++){ mh=Math.max(mh,C[k][3]); if(C[k][4]&1) lp++; const ips=C[k][6]; let d=-1; for(let q=ips.length-1;q>=0;q--) if(ips[q]>=0){d=q;break;}
+      const key=d<0?'ninguno':('hop '+(d+1)+' · '+IP[ips[d]][0]); death[key]=(death[key]||0)+1; }
+    const n=j-i+1, tipo = mh<=2?'LOCAL':(lp>=0.5*n?'BUCLE':'RED');
+    const cut={i0:i,i1:j,t0:c[0],t1:C[j][0]+itv,n,mh,lp,tipo,death:Object.entries(death).sort((a,b)=>b[1]-a[1]).slice(0,3)};
+    if(tipo==='BUCLE'){ const cnt={}; for(let k=i;k<=j;k++) if(C[k][4]&1){ C[k][6].slice(-8).forEach(x=>{ if(x>=0) cnt[IP[x][0]]=(cnt[IP[x][0]]||0)+1; }); } cut.loopips=Object.entries(cnt).sort((a,b)=>b[1]-a[1]).slice(0,2).map(x=>x[0]); }
+    cuts.push(cut); segs.push({t0:c[0],t1:Math.min(C[j][0]+itv,j+1<C.length?C[j+1][0]:1e18),pc:-1,cut,i0:i,i1:j});
+  } else { while(j+1<C.length && C[j+1][1]===c[1] && C[j+1][0]-C[j][0]<=1.5*itv) j++;
+    segs.push({t0:c[0],t1:Math.min(C[j][0]+itv,j+1<C.length?C[j+1][0]:1e18),pc:c[1],i0:i,i1:j}); }
+  i=j+1; }
+// ---- cabecera
+$('#h1').textContent=`MSM ${D.msm} · sonda ${D.probe}`;
+const reach=C.filter(c=>c[1]>=0).length;
+$('#h2').textContent=`destino ${D.target}${D.target_name?' ('+D.target_name+')':''} · intervalo ${itv}s · ${C.length} ciclos (${pct(reach/C.length)} con alcance) · ${fmt(T0)} → ${fmt(T1)} UTC · ${plist.length} camino(s) · ${cuts.length} corte(s) · ${D.huecos.length} hueco(s) de datos · hops ciegos estructurales: ${D.estructurales.length?D.estructurales.join(','):'ninguno'}`;
+// ---- línea de tiempo
+const svg=$('#tl'); const LM=46, RM=10;
+function W(){ return svg.clientWidth||1200; }
+const xs=t=>LM+(t-view[0])/(view[1]-view[0])*(W()-LM-RM), tx=x=>view[0]+(x-LM)/(W()-LM-RM)*(view[1]-view[0]);
+const tip=$('#tip'); function tipShow(e,t){ tip.textContent=t; tip.style.display='block'; tip.style.left=(e.clientX+12)+'px'; tip.style.top=(e.clientY+12)+'px'; }
+function drawTL(){
+  const w=W(); let o=`<defs><pattern id="hR" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fff"/><line x1="0" y1="0" x2="0" y2="6" stroke="#d62728" stroke-width="2.4"/></pattern>
+  <pattern id="hL" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fff"/><line x1="0" y1="0" x2="0" y2="6" stroke="#7b8794" stroke-width="2.4"/></pattern>
+  <pattern id="hB" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fde68a"/><line x1="0" y1="0" x2="0" y2="6" stroke="#b91c1c" stroke-width="2.4"/></pattern></defs>`;
+  // eje
+  const span=view[1]-view[0], nt=Math.max(4,Math.floor((w-LM)/120)); for(let k=0;k<=nt;k++){ const t=view[0]+span*k/nt, x=xs(t); o+=`<line x1="${x}" x2="${x}" y1="14" y2="226" stroke="#e5e8ee"/><text x="${x}" y="10" font-size="10" fill="#556" text-anchor="${k==0?'start':(k==nt?'end':'middle')}">${fmt(t).slice(span>3*86400?5:5)}</text>`; }
+  // carril de caminos
+  o+=`<text x="${LM-4}" y="40" font-size="10" fill="#556" text-anchor="end">camino</text><rect x="${LM}" y="20" width="${w-LM-RM}" height="34" fill="#f3f4f6" stroke="#e1e4e9"/>`;
+  D.huecos.forEach(h=>{ if(h[1]<view[0]||h[0]>view[1]) return; const a=xs(Math.max(h[0]+itv,view[0])), b=xs(Math.min(h[1],view[1])); if(b>a) o+=`<rect x="${a}" y="20" width="${Math.max(b-a,1)}" height="34" fill="#cbd5e1" fill-opacity=".55"><title>sin datos · ${h[2]} ciclo(s) · ${fmt(h[0])} → ${fmt(h[1])}</title></rect>`; });
+  segs.forEach((s,k)=>{ if(s.t1<view[0]||s.t0>view[1]) return; const a=xs(Math.max(s.t0,view[0])), b=xs(Math.min(s.t1,view[1])), bw=Math.max(b-a,.7);
+    if(s.pc<0){ const f=s.cut.tipo==='BUCLE'?'hB':(s.cut.tipo==='LOCAL'?'hL':'hR'); o+=`<rect data-s="${k}" x="${a}" y="22" width="${bw}" height="30" fill="url(#${f})" stroke="${s.cut.tipo==='LOCAL'?'#7b8794':'#d62728'}" stroke-width=".8"/>`; }
+    else o+=`<rect data-s="${k}" x="${a}" y="22" width="${bw}" height="30" fill="${pcol[s.pc]}" fill-opacity="${selPath===null||selPath===s.pc?1:.35}"/>`; });
+  // reasignados
+  C.forEach(c=>{ if(c[1]>=0 && c[2]!==c[1] && c[0]>=view[0] && c[0]<=view[1]) o+=`<line x1="${xs(c[0])}" x2="${xs(c[0])}" y1="54" y2="59" stroke="#7c3aed" stroke-width="1"/>`; });
+  o+=`<text x="${LM-4}" y="68" font-size="9" fill="#7c3aed" text-anchor="end">variante</text>`;
+  // RTT
+  const y0=76,hh=140; o+=`<text x="${LM-4}" y="${y0+10}" font-size="10" fill="#556" text-anchor="end">RTT ms</text><rect x="${LM}" y="${y0}" width="${w-LM-RM}" height="${hh}" fill="#fff" stroke="#e1e4e9"/>`;
+  const pts=[]; for(let i=0;i<C.length;i++){ const c=C[i]; if(c[0]<view[0]-itv||c[0]>view[1]+itv||c[5]==null) continue; pts.push(c); }
+  const vals=pts.map(c=>c[5]).sort((a,b)=>a-b); const ymax=vals.length?Math.max(vals[Math.floor(vals.length*.995)]*1.1,1):10;
+  for(let k=0;k<=4;k++){ const v=ymax*k/4, y=y0+hh-(v/ymax)*hh; o+=`<line x1="${LM}" x2="${w-RM}" y1="${y}" y2="${y}" stroke="#eef0f3"/><text x="${LM-4}" y="${y+3}" font-size="9" fill="#889" text-anchor="end">${v<10?v.toFixed(1):v.toFixed(0)}</text>`; }
+  let d='', prev=null; pts.forEach(c=>{ const x=xs(c[0]), y=y0+hh-Math.min(c[5]/ymax,1)*hh; d+=(prev!==null&&c[0]-prev<=1.5*itv?'L':'M')+x.toFixed(1)+' '+y.toFixed(1); prev=c[0]; });
+  o+=`<path d="${d}" fill="none" stroke="#334155" stroke-width=".9"/>`;
+  // ciclos de bucle/sin alcance marcados en el RTT
+  if(selCycle!==null){ const x=xs(C[selCycle][0]); o+=`<line x1="${x}" x2="${x}" y1="14" y2="${y0+hh}" stroke="#c0392b" stroke-width="1.5" stroke-dasharray="4 3"/>`; }
+  if(brush) o+=`<rect x="${Math.min(brush[0],brush[1])}" y="14" width="${Math.abs(brush[1]-brush[0])}" height="${y0+hh-14}" fill="#2563eb" fill-opacity=".15" stroke="#2563eb"/>`;
+  svg.innerHTML=o;
+  svg.querySelectorAll('rect[data-s]').forEach(r=>{ const s=segs[+r.dataset.s];
+    r.onmousemove=e=>tipShow(e, s.pc<0?`SIN ALCANCE (${s.cut.tipo})\n${fmts(s.t0)} → ${fmts(s.t1)}\n${s.cut.n} ciclos · hasta ${s.cut.mh} hops`:`${CAM[s.pc]}\n${fmts(s.t0)} → ${fmts(s.t1)} UTC · ${s.i1-s.i0+1} ciclos`);
+    r.onmouseleave=()=>tip.style.display='none'; });
+  $('#tlnote').innerHTML=`Colores = camino AS/IXP canónico · <span class="tag red">rayado rojo</span> sin alcance · <span class="tag loop">rayado amarillo/rojo</span> bucle de ruteo · <span class="tag loc">rayado gris</span> corte local · gris = sin datos · marcas violetas = ciclos reasignados al camino canónico · ventana: ${fmt(view[0])} → ${fmt(view[1])} UTC`;
+}
+let brush=null, down=false;
+svg.addEventListener('mousedown',e=>{ const r=svg.getBoundingClientRect(), x=e.clientX-r.left; if(x<LM) return; down=true; brush=[x,x]; });
+window.addEventListener('mousemove',e=>{ if(!down) return; const r=svg.getBoundingClientRect(); brush[1]=e.clientX-r.left; drawTL(); });
+window.addEventListener('mouseup',e=>{ if(!down) return; down=false; const r=svg.getBoundingClientRect(); brush[1]=e.clientX-r.left; const a=Math.min(brush[0],brush[1]), b=Math.max(brush[0],brush[1]); brush=null;
+  if(b-a>6){ view=[tx(a),tx(b)]; renderAll(); } else { clickAt(tx(b)); } });
+function clickAt(t){ let lo=0,hi=C.length-1; while(lo<hi){ const m=(lo+hi)>>1; if(C[m][0]<t) lo=m+1; else hi=m; } if(lo>0 && Math.abs(C[lo-1][0]-t)<Math.abs(C[lo][0]-t)) lo--; selCycle=lo; if(C[lo][1]>=0){ selPath=C[lo][1]; selSaltos=null; } renderAll(); }
+function zoom(f){ const c=(view[0]+view[1])/2, h=(view[1]-view[0])/2*f; view=[Math.max(T0,c-h),Math.min(T1,c+h)]; renderAll(); }
+$('#b-full').onclick=()=>{ view=[T0,T1]; renderAll(); }; $('#b-in').onclick=()=>zoom(.5); $('#b-out').onclick=()=>zoom(2);
+function goTo(t0,t1,i){ const m=Math.max(t1-t0,itv*6); view=[Math.max(T0,t0-m*.4),Math.min(T1,t1+m*.4)]; if(i!=null){ selCycle=i; if(C[i][1]>=0){ selPath=C[i][1]; selSaltos=null; } } renderAll(); }
+// ---- lista de caminos
+function renderPaths(){
+  let h='<table><tr><th>camino</th><th>ciclos</th><th>horas</th><th>RTT ms</th><th>hops</th></tr>';
+  plist.forEach(p=>{ h+=`<tr class="clk ${selPath===p.id?'sel':''}" data-p="${p.id}"><td><i class="chip" style="background:${p.color}"></i>${esc(CAM[p.id])}<div class="c">${fmt(p.first)} → ${fmt(p.last)}${p.merged?` · <span class="tag est">${p.merged} ciclos de variantes reasignados</span>`:''}${p.ciegos?` · ${p.ciegos} con hops ciegos`:''}</div></td><td>${p.n}</td><td>${(p.n*itv/3600).toFixed(1)}</td><td>${p.rtts==null?'-':p.rtts.toFixed(1)}</td><td>${p.hmin===p.hmax?p.hmin:p.hmin+'–'+p.hmax}</td></tr>`; });
+  $('#paths').innerHTML=h+'</table>'+(D.variantes.length?`<div class="note"><b>Variantes reasignadas</b> (mismos hops, hop silencioso o IXP transparente):<br>${D.variantes.map(v=>`${v[2]} ciclos · ${v[1]} hops · ${esc(v[0])} ⇒ ${esc(v[3])}`).join('<br>')}</div>`:'');
+  $('#paths').querySelectorAll('tr[data-p]').forEach(r=>r.onclick=()=>{ selPath=+r.dataset.p; selSaltos=null; renderAll(); });
+}
+function renderBlocks(){
+  let h='<table><tr><th>#</th><th>inicio → fin (UTC)</th><th>ciclos</th><th>rol</th><th>RTT</th></tr>';
+  D.bloques.forEach((b,k)=>{ h+=`<tr class="clk" data-k="${k}"><td>${k+1}</td><td>${fmt(b[0])} → ${fmt(b[1])}<div class="c"><i class="chip" style="background:${pcol[b[4]]||'#999'}"></i>${esc(CAM[b[4]]||'')}</div></td><td>${b[2]}</td><td>${esc(b[3].replace('ALTERNA_','ALT_'))}</td><td>${b[5]==null?'-':b[5]}</td></tr>`; });
+  $('#blocks').innerHTML=h+'</table>';
+  $('#blocks').querySelectorAll('tr[data-k]').forEach(r=>r.onclick=()=>{ const b=D.bloques[+r.dataset.k]; if(b[4]>=0) selPath=b[4]; selSaltos=null; goTo(b[0],b[1],null); });
+}
+function renderCuts(){
+  if(!cuts.length){ $('#cuts').innerHTML='<div class="c">(sin cortes sin alcance)</div>'; return; }
+  let h='<table><tr><th>inicio → fin</th><th>ciclos</th><th>tipo</th><th>dónde se pierde</th></tr>';
+  cuts.forEach((c,k)=>{ h+=`<tr class="clk" data-k="${k}"><td>${fmt(c.t0)} → ${fmt(c.t1)}</td><td>${c.n}</td><td><span class="tag ${c.tipo==='BUCLE'?'loop':(c.tipo==='LOCAL'?'loc':'red')}">${c.tipo}</span></td><td class="c">hasta ${c.mh} hops · último hop con respuesta: ${c.death.map(d=>esc(d[0])+' ×'+d[1]).join('; ')}${c.loopips?`<br>rebota entre ${c.loopips.map(esc).join(' ↔ ')}`:''}</td></tr>`; });
+  $('#cuts').innerHTML=h+'</table>';
+  $('#cuts').querySelectorAll('tr[data-k]').forEach(r=>r.onclick=()=>{ const c=cuts[+r.dataset.k]; goTo(c.t0,c.t1,c.i0); });
+}
+// ---- hops del camino seleccionado (en la ventana visible)
+function renderHops(){
+  const box=$('#hops'); if(selPath===null){ box.innerHTML='<div class="c">(sin caminos con alcance)</div>'; return; }
+  const cyc=C.filter(c=>c[1]===selPath&&c[0]>=view[0]&&c[0]<view[1]);
+  $('#hh').innerHTML=`<i class="chip" style="background:${pcol[selPath]}"></i>${esc(CAM[selPath])}`;
+  if(!cyc.length){ box.innerHTML='<div class="c">(el camino no tiene ciclos en la ventana visible: use “ventana completa”)</div>'; $('#hsel').textContent=''; return; }
+  const cl={}; cyc.forEach(c=>cl[c[3]]=(cl[c[3]]||0)+1); const keys=Object.keys(cl).map(Number).sort((a,b)=>cl[b]-cl[a]);
+  if(selSaltos===null||!cl[selSaltos]) selSaltos=keys[0];
+  $('#hsel').innerHTML=`${cyc.length} ciclos en la ventana · hops: <select id="sl">${keys.map(k=>`<option value="${k}" ${k===selSaltos?'selected':''}>${k} hops (${cl[k]} ciclos)</option>`).join('')}</select>`;
+  $('#sl').onchange=e=>{ selSaltos=+e.target.value; renderHops(); };
+  const use=cyc.filter(c=>c[3]===selSaltos), n=use.length; let h='<table><tr><th>hop</th><th>IP (% de los ciclos)</th><th>AS / IXP</th><th>nombre</th><th>silencio</th><th>RTT ms (mediana)</th></tr>', prevTok=null;
+  for(let j=0;j<selSaltos;j++){ const cnt={}, rt=[]; let sil=0; use.forEach(c=>{ const ip=c[6][j]; if(ip<0) sil++; else cnt[ip]=(cnt[ip]||0)+1; const r=c[7][j]; if(r!=null&&r>0) rt.push(r); });
+    const top=Object.entries(cnt).sort((a,b)=>b[1]-a[1]); const best=top.length?+top[0][0]:-1, t=best>=0?tok(best):'';
+    const est=D.estructurales.includes(j+1), cambio=t&&prevTok!==null&&t!==prevTok; if(t) prevTok=t;
+    h+=`<tr class="${cambio?'cambio':''}"><td>${j+1}${est?'<span class="tag est">ciego estructural</span>':''}</td><td class="mono">${top.slice(0,3).map(([i,k])=>`${esc(IP[i][0])} <span class="c">(${pct(k/n)})</span>`).join('<br>')||'<span class="silent">—</span>'}${top.length>3?`<div class="c">+${top.length-3} IP más</div>`:''}</td><td>${esc(t)}</td><td class="c">${best>=0?esc(IP[best][3]||''):''}</td><td class="${sil/n>=.5?'silent':''}">${pct(sil/n)}</td><td>${rt.length?med(rt).toFixed(1):'-'}</td></tr>`; }
+  box.innerHTML=h+'</table><div class="note">Tabla calculada con los ciclos de este camino y esta cantidad de hops dentro de la ventana visible. Línea gruesa = cambio de AS/IXP respecto del hop anterior con respuesta. Si hay varias IP por hop, hay balanceo de carga o rutas distintas con el mismo AS-path.</div>';
+}
+// ---- ciclo inspeccionado
+function renderInsp(){
+  const box=$('#insp'); if(selCycle===null){ return; } const c=C[selCycle]; const alc=c[1]>=0;
+  $('#ih').textContent=`Ciclo inspeccionado · ${fmts(c[0])} UTC`;
+  let h=`<div>${alc?`<i class="chip" style="background:${pcol[c[1]]}"></i><b>${esc(CAM[c[1]])}</b>`:'<span class="tag red">SIN ALCANCE</span>'}${alc&&c[2]!==c[1]?`<div class="c">camino original de este ciclo: ${esc(CAM[c[2]])} <span class="tag est">reasignado</span></div>`:''}<div class="c">${c[3]} hops${c[5]!=null?' · RTT destino '+c[5]+' ms':''}${c[4]&1?' <span class="tag loop">BUCLE</span>':''}${c[4]&2?' · con hops ciegos':''}</div></div>`;
+  h+='<table><tr><th>hop</th><th>IP</th><th>AS / IXP</th><th>nombre</th><th>RTT ms</th></tr>';
+  let death=-1; if(!alc){ for(let q=c[6].length-1;q>=0;q--) if(c[6][q]>=0){death=q;break;} }
+  c[6].forEach((ip,j)=>{ const r=c[7][j]; h+=`<tr class="${j===death?'muerte':''}"><td>${j+1}${j===death?' <span class="tag red">último con respuesta</span>':''}</td><td class="mono">${ip>=0?esc(IP[ip][0]):'<span class="silent">—</span>'}</td><td>${ip>=0?esc(tok(ip)):''}</td><td class="c">${ip>=0?esc(IP[ip][3]||''):''}</td><td>${r!=null&&r>0?r:''}</td></tr>`; });
+  box.innerHTML=h+'</table><div class="row"><button id="pv">◀ ciclo anterior</button> <button id="nx">ciclo siguiente ▶</button></div>';
+  $('#pv').onclick=()=>{ if(selCycle>0){ selCycle--; if(C[selCycle][1]>=0){selPath=C[selCycle][1];} renderAll(); } };
+  $('#nx').onclick=()=>{ if(selCycle<C.length-1){ selCycle++; if(C[selCycle][1]>=0){selPath=C[selCycle][1];} renderAll(); } };
+}
+function renderAll(){ drawTL(); renderPaths(); renderBlocks(); renderCuts(); renderHops(); renderInsp(); }
+window.addEventListener('resize',drawTL);
+renderAll();
+</script></body></html>'''
+
+
+def generar_visor_sonda(ruta_html, df_ciclos, paths_hops, df_bloques_cons, df_huecos, msm_id, probe_id,
+                        target_ip, target_name, intervalo_s, hops_estructurales, mapa_equiv):
+    """Visor HTML autocontenido de una sonda: línea de tiempo por camino, RTT, cortes, hops de cada camino y ciclo a ciclo."""
+    epoch = lambda s: ((pd.to_datetime(s) - pd.Timestamp("1970-01-01")).dt.total_seconds()).astype("int64")
+    t = epoch(df_ciclos["datetime"]).tolist()
+    caminos, idx = [], {}
+
+    def cid(p):
+        if p not in idx:
+            idx[p] = len(caminos)
+            caminos.append(p)
+        return idx[p]
+
+    ipidx, ipinfo_c = {}, []
+    for path in paths_hops:
+        for h in path:
+            ip = h.get("ip")
+            if ip and ip not in ipidx:
+                ipidx[ip] = len(ipidx)
+                ipinfo_c.append((ip, Counter(), Counter(), Counter()))
+            if ip:
+                _, ca, ci, cn = ipinfo_c[ipidx[ip]]
+                if h.get("asn") is not None:
+                    ca[h["asn"]] += 1
+                if h.get("ixp"):
+                    ci[str(h["ixp"])] += 1
+                if h.get("hostname"):
+                    cn[str(h["hostname"])] += 1
+    ipinfo = [[ip, (ca.most_common(1)[0][0] if ca else None), (ci.most_common(1)[0][0] if ci else None),
+               (cn.most_common(1)[0][0] if cn else None)] for ip, ca, ci, cn in ipinfo_c]
+
+    ciclos = []
+    for k, (row, path) in enumerate(zip(df_ciclos.itertuples(index=False), paths_hops)):
+        alc = bool(row.alcanzado)
+        pc = cid(row.as_ixp_path) if alc else -1
+        po = cid(row.as_ixp_path_orig) if alc else -1
+        rd = row.rtt_destino
+        ciclos.append([
+            t[k], pc, po, int(row.saltos), (1 if row.bucle else 0) | (2 if row.tiene_saltos_ciegos else 0),
+            (round(float(rd), 1) if alc and pd.notna(rd) and rd > 0 else None),
+            [ipidx[h["ip"]] if h.get("ip") else -1 for h in path],
+            [(round(float(h["rtt"]), 1) if isinstance(h.get("rtt"), (int, float)) and h["rtt"] > 0 else None) for h in path],
+        ])
+    bloques = []
+    if df_bloques_cons is not None and not df_bloques_cons.empty:
+        ini, fin = epoch(df_bloques_cons["inicio"]).tolist(), epoch(df_bloques_cons["fin"]).tolist()
+        for k, r in enumerate(df_bloques_cons.itertuples(index=False)):
+            rt = getattr(r, "rtt_mediano_ms", None)
+            bloques.append([ini[k], fin[k], int(r.ciclos), str(r.rol_camino), cid(str(r.camino)),
+                            (round(float(rt), 1) if rt is not None and pd.notna(rt) else None)])
+    huecos = []
+    if df_huecos is not None and not df_huecos.empty:
+        a, b = epoch(df_huecos["inicio"]).tolist(), epoch(df_huecos["fin"]).tolist()
+        huecos = [[a[k], b[k], int(f)] for k, f in enumerate(df_huecos["ciclos_faltantes"])]
+    est = df_ciclos[df_ciclos["alcanzado"]].groupby(["as_ixp_path_orig", "saltos"]).size()
+    variantes = [[px, int(sx), int(est.get((px, sx), 0)), py] for (px, sx), py in mapa_equiv.items()]
+    variantes.sort(key=lambda v: -v[2])
+    datos = {"msm": msm_id, "probe": probe_id, "target": target_ip, "target_name": target_name or "", "intervalo_s": int(intervalo_s),
+             "caminos": caminos, "ipinfo": ipinfo, "ciclos": ciclos, "bloques": bloques, "huecos": huecos,
+             "estructurales": sorted(int(h) for h in hops_estructurales), "variantes": variantes}
+    payload = json.dumps(datos, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    html = PLANTILLA_VISOR_SONDA.replace("__DATA__", payload).replace("__TITULO__", f"MSM {msm_id} · sonda {probe_id}")
+    with open(ruta_html, "w", encoding="utf-8") as f:
+        f.write(html)
+
+
+
+def verificar_caminos(ruta_json: str, intervalo_s=None, dir_base: str = "."):
     with open(ruta_json, "r", encoding="utf-8") as f:
         data = json.load(f)
 
     msm_id = data.get("measurementId")
     probe_id = data.get("sourceProbeId")
+    dir_out = os.path.join(dir_base, f"path_{msm_id}")     # todos los CSV y visores de la medición van a esta carpeta
+    os.makedirs(dir_out, exist_ok=True)
     traceroutes = data.get("traceroutes", [])
     if not traceroutes:
         raise ValueError(f"El archivo {ruta_json} no contiene traceroutes.")
@@ -834,7 +1076,7 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
     if intervalo_s is None:
         intervalo_s = estimar_intervalo_s(traceroutes_ord)
 
-    registros_ciclos = []
+    registros_ciclos, paths_hops = [], []
     for tr in traceroutes_ord:
         path = tr.get("path", [])
         if not path:
@@ -847,6 +1089,7 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
         else:
             as_path, tiene_saltos_ciegos = "NO_ALCANZADO", False
 
+        paths_hops.append(path)
         registros_ciclos.append(
             {
                 "datetime": formatear_fecha(tr["datetime"]),
@@ -937,9 +1180,9 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
     if not df_bloques_cons.empty:
         df_bloques_cons.insert(1, "target_ip", target_ip)
 
-    ruta_tramos_csv = f"tramos_msm{msm_id}_probe{probe_id}.csv"
-    ruta_bloques_csv = f"bloques_longitud_msm{msm_id}_probe{probe_id}.csv"
-    ruta_bloques_cons_csv = f"bloques_longitud_consolidado_msm{msm_id}_probe{probe_id}.csv"
+    ruta_tramos_csv = os.path.join(dir_out, f"tramos_msm{msm_id}_probe{probe_id}.csv")
+    ruta_bloques_csv = os.path.join(dir_out, f"bloques_longitud_msm{msm_id}_probe{probe_id}.csv")
+    ruta_bloques_cons_csv = os.path.join(dir_out, f"bloques_longitud_consolidado_msm{msm_id}_probe{probe_id}.csv")
 
     df_tramos.to_csv(ruta_tramos_csv, index=False, encoding="utf-8")
     df_bloques.to_csv(ruta_bloques_csv, index=False, encoding="utf-8")
@@ -963,7 +1206,7 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
         cobertura_global=(reg_global, esp_global),
     )
     df_huecos = calcular_huecos(df_ciclos, intervalo_s)
-    ruta_huecos_csv = f"huecos_msm{msm_id}_probe{probe_id}.csv"
+    ruta_huecos_csv = os.path.join(dir_out, f"huecos_msm{msm_id}_probe{probe_id}.csv")
     df_huecos.to_csv(ruta_huecos_csv, index=False, encoding="utf-8")
     if mapa_equiv:
         est = df_ciclos[df_ciclos["alcanzado"]].groupby(["as_ixp_path_orig", "saltos"]).size()
@@ -975,9 +1218,13 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
     if n_bucle:
         print(f" BUCLES DE RUTEO: {n_bucle} ciclo(s) sin alcance con >= {MIN_HOPS_BUCLE} hops que rebotan entre <= 2 direcciones (columna ciclos_bucle en tramos)")
     df_ing = construir_bloques_ingreso(df_ciclos)
-    ruta_ingreso_csv = f"ingreso_msm{msm_id}_probe{probe_id}.csv"
+    ruta_ingreso_csv = os.path.join(dir_out, f"ingreso_msm{msm_id}_probe{probe_id}.csv")
     df_ing.to_csv(ruta_ingreso_csv, index=False, encoding="utf-8")
     imprimir_resumen_ingreso(df_ing, msm_id, probe_id, intervalo_s, ruta_ingreso_csv)
+    ruta_visor = os.path.join(dir_out, f"visor_msm{msm_id}_probe{probe_id}.html")
+    generar_visor_sonda(ruta_visor, df_ciclos, paths_hops, df_bloques_cons, df_huecos, msm_id, probe_id,
+                        target_ip, target_name, intervalo_s, hops_estructurales, mapa_equiv)
+    print(f" [OK] Visor HTML de la sonda (traza completa, hop por hop): {ruta_visor}")
     return df_tramos, df_bloques, df_bloques_cons, df_sin_destino
 
 
@@ -1010,6 +1257,8 @@ if __name__ == "__main__":
     ap.add_argument("-m", "--measurement", type=int, default=None, help="Measurement ID (modo lote)")
     ap.add_argument("-p", "--probes", nargs="+", default=None, help="Probe IDs separados por espacio (modo lote)")
     ap.add_argument("-d", "--dir", default=".", help="carpeta donde buscar los .json (default: carpeta actual)")
+    ap.add_argument("-o", "--salida", default=".",
+                    help="carpeta base donde crear path_<measurementID> con los CSV y visores (default: carpeta actual)")
     ap.add_argument(
         "--intervalo-s", type=int, default=None,
         help="intervalo entre ciclos en segundos (por defecto se estima con la mediana de los timestamps)",
@@ -1043,7 +1292,7 @@ if __name__ == "__main__":
         print(f"# PROCESANDO {'sonda ' + pid + ' | ' if pid else ''}{os.path.basename(ruta)}")
         print("#" * 122)
         try:
-            verificar_caminos(ruta, args.intervalo_s)
+            verificar_caminos(ruta, args.intervalo_s, args.salida)
             resultados.append((pid or os.path.basename(ruta), "OK", ""))
         except Exception as e:   # una sonda con problemas no detiene el lote
             print(f"[ERROR] {ruta}: {type(e).__name__}: {e}")
@@ -1061,6 +1310,8 @@ if __name__ == "__main__":
         if args.measurement:
             ok = [r[0] for r in resultados if r[1] == "OK"]
             if ok:
-                print(f" Siguiente paso: python3 comparar_caminos_sondas.py -m {args.measurement} -p {' '.join(ok)}")
+                print(f" Archivos en: {os.path.join(args.salida, 'path_' + str(args.measurement))}")
+                print(f" Siguiente paso: python3 comparar_caminos_sondas.py -m {args.measurement} -p {' '.join(ok)}"
+                      + ("" if args.salida == "." else f" -d {os.path.join(args.salida, 'path_' + str(args.measurement))}"))
     if any(r[1] != "OK" for r in resultados):
         sys.exit(1)
