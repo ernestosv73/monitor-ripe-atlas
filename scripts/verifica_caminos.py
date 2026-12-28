@@ -641,6 +641,81 @@ def imprimir_resumen_cli(
     print(f" [OK] CSV Bloques Consolidados : {ruta_bloques_cons_csv}\n")
 
 
+MIN_CICLOS_INGRESO = 4   # bloques de ingreso más cortos se cuentan pero no se listan
+
+
+def firma_ingreso(path: list, n: int = 2) -> str:
+    """
+    Firma de ingreso al destino: IPs de los últimos `n` hops que RESPONDIERON antes del destino
+    (el hop final se excluye). Los hops ciegos se ignoran para que un silencio no cambie la firma.
+    Detecta cambios del router/enlace de entrada que el camino AS no refleja (p. ej. un router sin ASN
+    que reemplaza a un router con ASN en la misma posición).
+    """
+    previos = [h for h in path[:-1] if h.get("ip")]
+    ips = [h["ip"] for h in previos[-n:]]
+    return " > ".join(ips) if ips else "SIN_HOPS_PREVIOS"
+
+
+def construir_bloques_ingreso(df_ciclos: pd.DataFrame) -> pd.DataFrame:
+    """Run-length de la firma de ingreso sobre ciclos alcanzados (un ciclo no alcanzado corta el bloque)."""
+    d = df_ciclos.copy()
+    d["firma"] = np.where(d["alcanzado"], d["ingreso"], "NO_ALCANZADO")
+    d["bloque"] = (d["firma"] != d["firma"].shift()).cumsum()
+    filas = []
+    for _, g in d.groupby("bloque"):
+        if g["firma"].iloc[0] == "NO_ALCANZADO":
+            continue
+        rtt = g["rtt_destino"].dropna()
+        filas.append({
+            "inicio": g["datetime"].iloc[0],
+            "fin": g["datetime"].iloc[-1],
+            "ciclos": len(g),
+            "ingreso": g["firma"].iloc[0],
+            "rtt_mediano_ms": round(float(rtt.median()), 1) if not rtt.empty else np.nan,
+            "saltos_modal": int(g["saltos"].mode().iloc[0]),
+            "as_path_modal": g["as_ixp_path"].mode().iloc[0],
+        })
+    return pd.DataFrame(filas)
+
+
+def imprimir_resumen_ingreso(df_ing: pd.DataFrame, msm_id, probe_id, intervalo_s, ruta_csv,
+                             min_ciclos: int = MIN_CICLOS_INGRESO):
+    print("\n" + "=" * 122)
+    print(f" INGRESO AL DESTINO (últimos 2 hops con respuesta) | msm {msm_id} | sonda {probe_id}")
+    print("=" * 122)
+    if df_ing.empty:
+        print(" Sin ciclos alcanzados.")
+        return
+    res = (df_ing.groupby("ingreso")
+           .agg(ciclos=("ciclos", "sum"), episodios=("ciclos", "size"),
+                primer_inicio=("inicio", "min"), ultimo_fin=("fin", "max"),
+                rtt_mediano_ms=("rtt_mediano_ms", "median"),
+                as_path_modal=("as_path_modal", lambda x: x.mode().iloc[0]))
+           .sort_values("ciclos", ascending=False))
+    print(" Firmas distintas (ordenadas por tiempo acumulado):")
+    for firma, r in res.iterrows():
+        horas = r["ciclos"] * intervalo_s / 3600
+        print(f"   {firma:<44} {horas:8.2f} h | {int(r['episodios']):>3} episodio(s) | RTT med {r['rtt_mediano_ms']:>6.1f} ms"
+              f" | {r['primer_inicio']} -> {r['ultimo_fin']} | {r['as_path_modal']}")
+    if len(res) == 1:
+        print(" Ingreso único en toda la medición.")
+    else:
+        principal = res.index[0]
+        rtt_p = res.iloc[0]["rtt_mediano_ms"]
+        print(f"\n Cambios de ingreso respecto del principal ({principal}), bloques >= {min_ciclos} ciclos:")
+        largos = df_ing[(df_ing["ingreso"] != principal) & (df_ing["ciclos"] >= min_ciclos)]
+        cortos = int(((df_ing["ingreso"] != principal) & (df_ing["ciclos"] < min_ciclos)).sum())
+        for _, r in largos.head(40).iterrows():
+            dh = r["ciclos"] * intervalo_s / 3600
+            d_rtt = r["rtt_mediano_ms"] - rtt_p
+            print(f"   {r['inicio']} -> {r['fin']} | {dh:7.2f} h | {r['ingreso']:<44} | dRTT {d_rtt:+7.1f} ms | {r['as_path_modal']}")
+        if len(largos) > 40:
+            print(f"   ... {len(largos) - 40} bloques más (ver CSV)")
+        if cortos:
+            print(f"   (+ {cortos} bloques de < {min_ciclos} ciclos no listados)")
+    print(f" CSV: {ruta_csv}")
+
+
 def verificar_caminos(ruta_json: str, intervalo_s=None):
     with open(ruta_json, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -678,6 +753,8 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
                 "as_ixp_path": as_path,
                 "tiene_saltos_ciegos": tiene_saltos_ciegos,
                 "saltos": cantidad_saltos,
+                "ingreso": firma_ingreso(path) if alcanzado else "NO_ALCANZADO",
+                "rtt_destino": path[-1].get("rtt") if alcanzado else None,
             }
         )
 
@@ -768,6 +845,10 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
         intervalo_s=intervalo_s,
         cobertura_global=(reg_global, esp_global),
     )
+    df_ing = construir_bloques_ingreso(df_ciclos)
+    ruta_ingreso_csv = f"ingreso_msm{msm_id}_probe{probe_id}.csv"
+    df_ing.to_csv(ruta_ingreso_csv, index=False, encoding="utf-8")
+    imprimir_resumen_ingreso(df_ing, msm_id, probe_id, intervalo_s, ruta_ingreso_csv)
     return df_tramos, df_bloques, df_bloques_cons, df_sin_destino
 
 
