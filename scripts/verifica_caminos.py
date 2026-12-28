@@ -716,6 +716,35 @@ def imprimir_resumen_ingreso(df_ing: pd.DataFrame, msm_id, probe_id, intervalo_s
     print(f" CSV: {ruta_csv}")
 
 
+MIN_HOPS_BUCLE = 30       # un traceroute que llega casi al TTL máximo sin alcanzar el destino
+MIN_RESP_BUCLE = 6        # hops con respuesta que se examinan al final de la traza
+
+
+def detectar_bucle(path: list) -> bool:
+    """
+    Bucle de ruteo: traza sin alcance, de >= MIN_HOPS_BUCLE hops, cuyos últimos hops con respuesta
+    repiten <= 2 direcciones distintas (el paquete rebota entre dos routers hasta agotar el TTL).
+    """
+    if len(path) < MIN_HOPS_BUCLE:
+        return False
+    ips = [h["ip"] for h in path if h.get("ip")]
+    cola = ips[-max(MIN_RESP_BUCLE, 8):]
+    return len(cola) >= MIN_RESP_BUCLE and len(set(cola)) <= 2
+
+
+def calcular_huecos(df_ciclos: pd.DataFrame, intervalo_s: int) -> pd.DataFrame:
+    """Huecos de datos: pares de registros consecutivos separados por > 1,5 intervalos (ciclos sin traza)."""
+    t = pd.to_datetime(df_ciclos["datetime"]).reset_index(drop=True)
+    d = t.diff().dt.total_seconds()
+    idx = d.index[d > 1.5 * intervalo_s]
+    filas = [{
+        "inicio": t[i - 1].strftime("%Y-%m-%d %H:%M:%S"),
+        "fin": t[i].strftime("%Y-%m-%d %H:%M:%S"),
+        "ciclos_faltantes": int(max(round(d[i] / intervalo_s) - 1, 1)),
+    } for i in idx]
+    return pd.DataFrame(filas, columns=["inicio", "fin", "ciclos_faltantes"])
+
+
 def verificar_caminos(ruta_json: str, intervalo_s=None):
     with open(ruta_json, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -753,6 +782,7 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
                 "as_ixp_path": as_path,
                 "tiene_saltos_ciegos": tiene_saltos_ciegos,
                 "saltos": cantidad_saltos,
+                "bucle": (not alcanzado) and detectar_bucle(path),
                 "ingreso": firma_ingreso(path) if alcanzado else "NO_ALCANZADO",
                 "rtt_destino": path[-1].get("rtt") if alcanzado else None,
             }
@@ -798,6 +828,7 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
                 "saltos_modales": int(saltos_modales),
                 "persistencia": persistencia,
                 "hops_ciegos_estructurales": ",".join(str(h) for h in sorted(hops_estructurales)),
+                "ciclos_bucle": int(grupo["bucle"].sum()),
             }
         )
 
@@ -845,6 +876,13 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
         intervalo_s=intervalo_s,
         cobertura_global=(reg_global, esp_global),
     )
+    df_huecos = calcular_huecos(df_ciclos, intervalo_s)
+    ruta_huecos_csv = f"huecos_msm{msm_id}_probe{probe_id}.csv"
+    df_huecos.to_csv(ruta_huecos_csv, index=False, encoding="utf-8")
+    n_bucle = int(df_ciclos["bucle"].sum())
+    print(f"\n DATOS FALTANTES: {len(df_huecos)} hueco(s), {int(df_huecos['ciclos_faltantes'].sum()) if len(df_huecos) else 0} ciclo(s) sin traza | CSV: {ruta_huecos_csv}")
+    if n_bucle:
+        print(f" BUCLES DE RUTEO: {n_bucle} ciclo(s) sin alcance con >= {MIN_HOPS_BUCLE} hops que rebotan entre <= 2 direcciones (columna ciclos_bucle en tramos)")
     df_ing = construir_bloques_ingreso(df_ciclos)
     ruta_ingreso_csv = f"ingreso_msm{msm_id}_probe{probe_id}.csv"
     df_ing.to_csv(ruta_ingreso_csv, index=False, encoding="utf-8")
