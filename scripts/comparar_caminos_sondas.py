@@ -278,6 +278,8 @@ def cargar_bloques_sondas(msm_id: int, probe_ids: list, usar_sin_consolidar: boo
             df["ciclos_esperados"] = df["ciclos"]
         if "rol_camino" not in df.columns:
             df["rol_camino"] = clasificar_rol_fallback(df)
+        if "rtt_mediano_ms" not in df.columns:
+            df["rtt_mediano_ms"] = float("nan")   # CSV de una versión anterior de verifica_caminos.py
 
         df["camino"] = df["camino"].astype(str).str.strip()
         df["probe_id"] = str(pid)
@@ -630,7 +632,7 @@ def _upstream_en(df_p: pd.DataFrame, t, tol, col, hacia="cubre"):
     return sig.sort_values("dt_inicio").iloc[0][col] if not sig.empty else "?"
 
 
-def calcular_eventos(df_all, cortes_por_sonda, tolerancia_seg, col="camino_sin_origen", col3="upstream_destino"):
+def calcular_eventos(df_all, cortes_por_sonda, tolerancia_seg, col="camino_sin_origen", col3="upstream_destino", intervalo_s=None, lag_ciclos=2):
     """
     Eventos = cambios del camino troncal (N2) de una sonda entre bloques consecutivos, más el inicio y
     el fin de sus cortes sin alcance. Se agrupan entre sondas con la tolerancia indicada.
@@ -665,16 +667,49 @@ def calcular_eventos(df_all, cortes_por_sonda, tolerancia_seg, col="camino_sin_o
             act = [e]
     grupos.append(act)
 
+    # Rezagados: una sonda que hace el MISMO cambio (mismo upstream N3 antes y después) hasta `lag_ciclos` ciclos después
+    # del inicio de un evento multi-sonda forma parte de ese evento (desfase de muestreo / convergencia), no de uno local.
+    if intervalo_s and lag_ciclos and lag_ciclos > 0:
+        lag_seg = lag_ciclos * intervalo_s + tolerancia_seg
+        marcas = (SIN_ALCANCE, SIN_ALCANCE_LOCAL)
+        es_cambio = lambda x: x["de"] not in marcas and x["a"] not in marcas
+        res = []
+        for g in grupos:
+            unido = False
+            if len(g) == 1 and es_cambio(g[0]):
+                e = g[0]
+                for g1 in reversed(res):
+                    dt = (e["t"] - g1[0]["t"]).total_seconds()
+                    if dt > lag_seg:
+                        break
+                    pr1 = {x["probe"] for x in g1}
+                    if len(pr1) >= 2 and e["probe"] not in pr1:
+                        cam1 = [x for x in g1 if es_cambio(x)]
+                        if e["de3"] in {x["de3"] for x in cam1} and e["a3"] in {x["a3"] for x in cam1}:
+                            g1.append(dict(e, lag=int(dt)))
+                            unido = True
+                            break
+            if not unido:
+                res.append(g)
+        grupos = res
+
     filas = []
     n_multi = n_local = 0
     orden = lambda x: int(x) if str(x).isdigit() else 0
     for g in grupos:
         t0 = g[0]["t"]
-        vistos, trans = set(), []
+        por_probe = {}
         for e in g:
-            if e["probe"] not in vistos:
-                vistos.add(e["probe"])
-                trans.append(e)
+            por_probe.setdefault(e["probe"], []).append(e)
+        vistos, trans = set(por_probe), []
+        for evs in por_probe.values():
+            elegido = evs[0]
+            # si el fin de un corte coincide con el cambio de bloque que lo sigue, se informa el fin del corte
+            # (SIN_ALCANCE => camino) y no el cambio de camino previo al corte
+            cortes_ev = [x for x in evs if x["de"] in (SIN_ALCANCE, SIN_ALCANCE_LOCAL)]
+            if cortes_ev and any(x is not cortes_ev[0] and x["a"] == cortes_ev[0]["a"] for x in evs):
+                elegido = cortes_ev[0]
+            trans.append(elegido)
         activas = [p for p, (a, b) in rangos.items() if a - tol <= t0 <= b + tol]
         sin_cambio = []
         for p in sorted(set(activas) - vistos, key=orden):
@@ -700,7 +735,8 @@ def calcular_eventos(df_all, cortes_por_sonda, tolerancia_seg, col="camino_sin_o
             "sondas_sin_cambio": ", ".join(f"{p} ({u})" for p, u in sin_cambio),
             "destino_comun_troncal": next(iter(destinos)) if len(destinos) == 1 else "",
             "destino_comun_upstream": next(iter(destinos3)) if len(destinos3) == 1 else "",
-            "detalle": " ; ".join(f"{e['probe']}: {e['de']} => {e['a']}" for e in trans),
+            "detalle": " ; ".join(
+                f"{e['probe']}: {e['de']} => {e['a']}" + (f" (+{e['lag'] // 60} min)" if e.get("lag") else "") for e in trans),
             "_trans": trans,
             "_sin_cambio": sin_cambio,
         })
@@ -839,6 +875,79 @@ def imprimir_tabla_sondas_cli(metadatos, msm_id, target_global):
     print(" (* ASN v6 inferido desde la traza cuando no está declarado en el perfil de la sonda)")
 
 
+def _mediana_ponderada(vals, pesos) -> float:
+    v = sorted(zip(vals, pesos))
+    tot, acum = sum(p for _, p in v), 0.0
+    for x, p in v:
+        acum += p
+        if acum >= tot / 2:
+            return float(x)
+    return float(v[-1][0])
+
+
+def calcular_rtt_elevado(df_cmp, factor: float = 2.0, ref: str = "mediana"):
+    """
+    RTT mediano al destino de cada camino de cada sonda y comparación con el de los caminos PRINCIPALES de las otras sondas.
+    Referencia de una sonda = mediana (o mínimo) de los RTT principales de las demás. Se marca el camino cuyo RTT la supera
+    `factor` veces. Se informa también cuántas veces supera el principal de la propia sonda.
+    """
+    d = df_cmp[df_cmp["rtt_mediano_ms"].notna() & (df_cmp["rtt_mediano_ms"] > 0)]
+    if d.empty:
+        return pd.DataFrame()
+    filas = []
+    for (pid, cam), g in d.groupby(["probe_id", "camino_exacto"]):
+        pr = (g["rol_camino"] == "PRINCIPAL").any()
+        filas.append({
+            "probe_id": pid, "camino": cam, "rol_camino": "PRINCIPAL" if pr else str(g["rol_camino"].iloc[0]),
+            "ciclos": int(g["ciclos"].sum()),
+            "horas": round(float(((g["dt_fin_ef"] - g["dt_inicio"]).dt.total_seconds() / 3600).sum()), 2),
+            "rtt_mediano_ms": round(_mediana_ponderada(g["rtt_mediano_ms"], g["ciclos"]), 2),
+        })
+    df = pd.DataFrame(filas)
+    prin = {}
+    for pid, g in df[df["rol_camino"] == "PRINCIPAL"].groupby("probe_id"):
+        prin[pid] = _mediana_ponderada(g["rtt_mediano_ms"], g["ciclos"])
+    refs, desc = {}, {}
+    for pid in df["probe_id"].unique():
+        otros = {q: v for q, v in prin.items() if q != pid}
+        if not otros:
+            continue
+        if ref == "min":
+            q = min(otros, key=otros.get)
+            refs[pid], desc[pid] = otros[q], f"principal de {q}"
+        else:
+            refs[pid], desc[pid] = float(pd.Series(list(otros.values())).median()), f"mediana de {len(otros)} sondas"
+    df["ref_rtt_ms"] = df["probe_id"].map(refs).round(2)
+    df["ref"] = df["probe_id"].map(desc)
+    df["veces_ref"] = (df["rtt_mediano_ms"] / df["ref_rtt_ms"]).round(2)
+    df["rtt_principal_propio_ms"] = df["probe_id"].map(prin).round(2)
+    df["veces_propio"] = (df["rtt_mediano_ms"] / df["rtt_principal_propio_ms"]).round(2)
+    df["rtt_elevado"] = df["veces_ref"] > factor
+    return df.sort_values(["probe_id", "horas"], ascending=[True, False]).reset_index(drop=True)
+
+
+def imprimir_rtt_cli(df_rtt, msm_id, factor, ref):
+    print("\n" + LINEA)
+    desc = "mediana de los RTT principales de las demás sondas" if ref == "mediana" else "RTT principal más bajo de las demás sondas"
+    print(f" CAMINOS CON RTT ELEVADO (> {factor:g} x {desc}) | MSM ID: {msm_id}")
+    print(LINEA)
+    if df_rtt is None or df_rtt.empty:
+        print(" (Sin datos de RTT: ejecute verifica_caminos.py nuevamente para generar la columna rtt_mediano_ms)")
+        print(LINEA)
+        return
+    el = df_rtt[df_rtt["rtt_elevado"]]
+    if el.empty:
+        print(" (Ningún camino supera el umbral)")
+    for pid, g in el.groupby("probe_id", sort=False):
+        print(f" Sonda {pid} | referencia: {g['ref_rtt_ms'].iloc[0]:g} ms ({g['ref'].iloc[0]}) | RTT principal propio: {g['rtt_principal_propio_ms'].iloc[0]:g} ms")
+        for _, r in g.iterrows():
+            print(f"    {r['rol_camino']:<17} | {r['rtt_mediano_ms']:>7.1f} ms | x{r['veces_ref']:<5.1f} ref | x{r['veces_propio']:<5.1f} propio | "
+                  f"{r['horas']:>8.1f} h ({r['ciclos']} ciclos) | {r['camino']}")
+    print(" * RTT = mediana del último hop (destino) en ciclos alcanzados; depende de la distancia de la sonda, por eso es una marca para revisar,")
+    print("   no un diagnóstico. '--ref-rtt min' compara contra el RTT principal más bajo de las otras sondas; '--factor-rtt' cambia el umbral.")
+    print(LINEA)
+
+
 def imprimir_resumen_sondas(df_all_pre, cortes_por_sonda, plegadas, intervalo_s):
     print("\n" + LINEA)
     print(f" RESUMEN POR SONDA | intervalo: {intervalo_s} s")
@@ -918,7 +1027,8 @@ def imprimir_eventos_cli(df_ev, msm_id, total_sondas, grupos_rec=None):
         for t in e["_trans"]:
             nota = "  [upstream N3 sin cambio]" if t["de3"] == t["a3"] and SIN_ALCANCE not in (t["de"], t["a"]) \
                 and SIN_ALCANCE_LOCAL not in (t["de"], t["a"]) else ""
-            print(f"      {t['probe']:<8}: {t['de']}  =>  {t['a']}{nota}")
+            lag = f"  (+{t['lag'] // 60} min)" if t.get("lag") else ""
+            print(f"      {t['probe']:<8}: {t['de']}  =>  {t['a']}{nota}{lag}")
         if e["_sin_cambio"]:
             print("      sin cambio: " + "; ".join(f"{p} ({u})" for p, u in e["_sin_cambio"]))
         if e["destino_comun_troncal"]:
@@ -990,7 +1100,10 @@ def _datos_nivel_visor(df_n, min_horas_visor: float = 0.0) -> dict:
     return {"ventanas": vent, "resumen": resumen}
 
 
-def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, df_troncal, df_upstream, df_ev, intervalo_s, min_horas_visor=0.0, owners=None) -> dict:
+def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, df_troncal, df_upstream, df_ev, intervalo_s, min_horas_visor=0.0, owners=None, df_rtt=None) -> dict:
+    rtt_x = {}
+    if df_rtt is not None and not df_rtt.empty:
+        rtt_x = {(r["probe_id"], r["camino"]): float(r["veces_ref"]) for _, r in df_rtt[df_rtt["rtt_elevado"]].iterrows()}
     sondas = []
     for m in metadatos:
         pid = m["probe_id"]
@@ -1000,6 +1113,8 @@ def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, d
             "ex": r["camino_exacto"], "n2": r["camino_sin_origen"], "n3": r["upstream_destino"],
             "rol": str(r["rol_camino"]), "ciclos": int(r["ciclos"]),
             "ciegos": round(float(r["frac_ciegos"]), 3), "hops": int(r["max_hops"]),
+            "rtt": (round(float(r["rtt_mediano_ms"]), 1) if pd.notna(r.get("rtt_mediano_ms")) else None),
+            "rttx": rtt_x.get((pid, r["camino_exacto"])),
         } for _, r in g.iterrows()]
         cortes = [{"t0": _ms(c[0]), "t1": _ms(c[1]), "ciclos": int(c[2]), "tipo": c[3], "saltos": int(c[4])}
                   for c in cortes_por_sonda.get(pid, [])]
@@ -1010,7 +1125,7 @@ def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, d
         for _, e in df_ev[df_ev["n_cambian"] >= 2].iterrows():
             eventos.append({
                 "id": e["evento_id"], "t": _ms(e["inicio"]), "n": int(e["n_cambian"]), "nact": int(e["n_activas"]),
-                "trans": [{"p": t["probe"], "de": t["de"], "a": t["a"], "de3": t["de3"], "a3": t["a3"]} for t in e["_trans"]],
+                "trans": [{"p": t["probe"], "de": t["de"], "a": t["a"], "de3": t["de3"], "a3": t["a3"], "lag": int(t.get("lag", 0))} for t in e["_trans"]],
                 "sin": [[p, u] for p, u in e["_sin_cambio"]],
                 "dest2": e["destino_comun_troncal"], "dest3": e["destino_comun_upstream"],
             })
@@ -1105,7 +1220,7 @@ button{font:inherit;padding:1px 8px;border:1px solid #b8c0cc;border-radius:4px;b
    <div class="sub">Grafo de caminos · grosor = horas acumuladas en la ventana visible · resaltado = coincidencia seleccionada</div>
    <svg id="gsvg" width="100%"></svg>
    <div id="grep" class="sub" style="display:none;color:#b91c1c"></div>
-   <div class="sub">Línea de tiempo por sonda</div>
+   <div class="sub">Línea de tiempo por sonda · <span style="color:#dc2626">▬</span> franja roja = RTT elevado respecto de las otras sondas (ver tooltip y CLI)</div>
    <svg id="svg" width="100%"></svg>
   </div>
   <div id="legend"></div>
@@ -1347,8 +1462,9 @@ function render(){
           if(tr && (near(b.t0)||near(b.t1))) { op=1; extra=near(b.t0)?' stroke="#000" stroke-width="2"':' stroke="#000" stroke-width="2" stroke-dasharray="4 3"'; }
           else if(b.t0<=evSel.t && b.t1>evSel.t && !tr) op=.6; }
       }
-      const ti=tipIdx(`Sonda ${s.id} · ${b.rol}\n${fmt(b.t0)} → ${fmt(b.t1)} UTC (${((b.t1-b.t0)/3600e3).toFixed(1)} h, ${b.ciclos} ciclos)\nCamino: ${b.ex}\nN2: ${b.n2}\nN3: ${b.n3}\nhops ${b.hops} · ciegos ${(b.ciegos*100).toFixed(0)}%`);
+      const ti=tipIdx(`Sonda ${s.id} · ${b.rol}\n${fmt(b.t0)} → ${fmt(b.t1)} UTC (${((b.t1-b.t0)/3600e3).toFixed(1)} h, ${b.ciclos} ciclos)\nCamino: ${b.ex}\nN2: ${b.n2}\nN3: ${b.n3}\nhops ${b.hops} · ciegos ${(b.ciegos*100).toFixed(0)}%${b.rtt!=null?`\nRTT mediano ${b.rtt} ms`+(b.rttx?` · ⚠ ${b.rttx}x la referencia`:''):''}`);
       o+=`<rect data-t="${ti}" x="${a}" y="${yy+2}" width="${w}" height="${RH-4}" fill="${color[b.ex]}" fill-opacity="${op}"${extra} rx="2"/>`;
+      if(b.rttx) o+=`<rect x="${a}" y="${yy+RH-8}" width="${w}" height="5" fill="#dc2626" fill-opacity="${Math.max(op,.5)}" pointer-events="none"/>`;
       if(w>70 && op>.5){ const txt=short(b.ex), mx=Math.floor(w/5.6); o+=`<text x="${a+4}" y="${yy+RH/2+3}" font-size="10" fill="#fff" pointer-events="none" style="paint-order:stroke;stroke:rgba(0,0,0,.45);stroke-width:2px">${esc(txt.length>mx? txt.slice(0,mx-1)+'…':txt)}</text>`; }
     });
     // segmentos brillantes de la selección N2/N3
@@ -1403,6 +1519,12 @@ def main():
     ap.add_argument("--min-ciclos-corte", type=int, default=3, help="Ciclos sin alcance mínimos para contar un corte (default 3)")
     ap.add_argument("--gap-corte-ciclos", type=int, default=1, help="Ciclos alcanzados tolerados dentro de un mismo corte (default 1)")
     ap.add_argument("--max-saltos-local", type=int, default=2, help="Un corte cuyos traceroutes no pasan de N hops es LOCAL (default 2)")
+    ap.add_argument("--lag-eventos-ciclos", type=int, default=2,
+                    help="Una sonda que hace el mismo cambio hasta N ciclos después de un evento multi-sonda se une a él (default 2; 0 = no unir)")
+    ap.add_argument("--factor-rtt", type=float, default=2.0,
+                    help="Se marca un camino cuyo RTT mediano supera N veces el de referencia (default 2)")
+    ap.add_argument("--ref-rtt", choices=["mediana", "min"], default="mediana",
+                    help="Referencia de RTT: mediana (default) o mínimo de los RTT de los caminos principales de las OTRAS sondas")
     ap.add_argument("--html", default=None, help="Ruta del visor HTML (default visor_comparativa_msm<id>.html)")
     ap.add_argument("--min-horas-visor", type=float, default=1.0,
                     help="El visor HTML solo dibuja ventanas de coincidencia de al menos N horas (default 1.0; CSV y CLI no se filtran)")
@@ -1481,13 +1603,20 @@ def main():
         print(f" [OK] CSV {nombre} exportado en: {ruta}")
 
     cortes_cmp = {p: c for p, c in cortes_por_sonda.items() if p not in sondas_destino}
-    df_ev = calcular_eventos(df_cmp, cortes_cmp, args.tolerancia_seg)
+    df_ev = calcular_eventos(df_cmp, cortes_cmp, args.tolerancia_seg, intervalo_s=intervalo_s, lag_ciclos=args.lag_eventos_ciclos)
     df_ev, grupos_rec = agrupar_eventos_recurrentes(df_ev, args.min_rep_recurrente)
     ruta_ev = f"comparativa_eventos_msm{msm_id}.csv"
     if not df_ev.empty:
         df_ev.drop(columns=["_trans", "_sin_cambio"]).to_csv(ruta_ev, index=False, encoding="utf-8")
     imprimir_eventos_cli(df_ev, msm_id, total, grupos_rec)
     print(f" [OK] CSV eventos exportado en: {ruta_ev}")
+
+    df_rtt = calcular_rtt_elevado(df_cmp, args.factor_rtt, args.ref_rtt)
+    imprimir_rtt_cli(df_rtt, msm_id, args.factor_rtt, args.ref_rtt)
+    if not df_rtt.empty:
+        ruta_rtt = f"comparativa_rtt_msm{msm_id}.csv"
+        df_rtt.to_csv(ruta_rtt, index=False, encoding="utf-8")
+        print(f" [OK] CSV RTT exportado en: {ruta_rtt}")
 
     df_c = calcular_cortes_simultaneos(cortes_por_sonda, args.tolerancia_seg, 0.0)
     ruta_c = f"comparativa_cortes_msm{msm_id}.csv"
@@ -1515,7 +1644,7 @@ def main():
         tokens = {t for c in df_pre["camino_exacto"] for t in c.split(" -> ")}
         owners = obtener_owners_asn(sorted(tokens), not args.sin_api)
         datos = construir_datos_visor(msm_id, target_global, metadatos, df_pre, cortes_por_sonda,
-                                      niveles_df.get("troncal"), niveles_df.get("upstream"), df_ev, intervalo_s, args.min_horas_visor, owners)
+                                      niveles_df.get("troncal"), niveles_df.get("upstream"), df_ev, intervalo_s, args.min_horas_visor, owners, df_rtt)
         generar_visor_html(datos, ruta_html)
         print(f" [OK] Visor HTML generado en: {ruta_html}\n")
 
@@ -1533,6 +1662,8 @@ def main():
     print("  * Cobertura de ventana: se calcula con los huecos reales de datos de cada sonda (huecos_*.csv de verifica_caminos.py).")
     print("  * Cortes tipo BUCLE: >= 50% de los ciclos del corte llegan a >= 30 hops rebotando entre <= 2 direcciones (bucle de ruteo).")
     print("  * Una alterna que es el principal con un token IXP interior de más (mismos hops) se pliega al principal (IXP transparente).")
+    print(f"  * Eventos: una sonda que hace el mismo cambio (mismo upstream N3) hasta {args.lag_eventos_ciclos} ciclos después se une al evento y se marca '(+N min)'.")
+    print("  * RTT: mediana del destino por camino; se marcan los que superan --factor-rtt veces la referencia de las otras sondas (ver sección RTT).")
     print("  * Los eventos de pocos ciclos (transitorios) no están en los bloques y no se muestran aquí.")
 
 
