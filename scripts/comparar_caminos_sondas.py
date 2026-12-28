@@ -10,7 +10,7 @@ Salidas:
   - Ventanas compartidas en 3 niveles (N1 camino exacto, N2 troncal/IXP, N3 upstream de entrada)
   - Eventos simultáneos (puntos de cambio y cortes alineados en el tiempo entre sondas)
   - Cortes sin alcance (por sonda y simultáneos)
-  - CSVs: comparativa_{exacta,troncal,upstream,eventos,cortes}_msm<id>.csv
+  - CSVs: comparativa_{exacta,troncal,upstream,eventos,cortes,rtt}_msm<id>.csv (en path_<id>/ junto a los de verifica_caminos.py)
 """
 import argparse
 import json
@@ -23,6 +23,18 @@ import pandas as pd
 
 UMBRAL_COBERTURA_AVISO = 0.95
 UMBRAL_FRAC_CIEGOS_DIRECTO = 0.5   # >= esto, un camino de 2 tokens no se etiqueta DIRECTO
+DIR_DATOS = "."    # carpeta de los CSV de verifica_caminos.py (path_<msm>)
+DIR_SALIDA = "."   # carpeta donde se escriben los CSV y el visor de la comparativa
+
+
+def _ruta(nombre: str) -> str:
+    return os.path.join(DIR_DATOS, nombre)
+
+
+def _ruta_sal(nombre: str) -> str:
+    return os.path.join(DIR_SALIDA, nombre)
+
+
 SIN_ALCANCE = "SIN_ALCANCE"
 SIN_ALCANCE_LOCAL = "SIN_ALCANCE_LOCAL"   # corte cuyo traceroute no sale de la red local (<= --max-saltos-local hops)
 
@@ -224,7 +236,7 @@ def estimar_intervalo_s(msm_id: int, probe_ids: list) -> int:
     """Mediana de (fin-inicio)/(ciclos-1) de los tramos con >=10 ciclos, redondeada al minuto."""
     vals = []
     for pid in probe_ids:
-        ruta = f"tramos_msm{msm_id}_probe{pid}.csv"
+        ruta = _ruta(f"tramos_msm{msm_id}_probe{pid}.csv")
         if not os.path.exists(ruta):
             continue
         t = pd.read_csv(ruta)
@@ -242,8 +254,8 @@ def estimar_intervalo_s(msm_id: int, probe_ids: list) -> int:
 def cargar_bloques_sondas(msm_id: int, probe_ids: list, usar_sin_consolidar: bool = False, usar_api: bool = True):
     frames, metadatos, targets = [], [], set()
     for pid in probe_ids:
-        archivo_cons = f"bloques_longitud_consolidado_msm{msm_id}_probe{pid}.csv"
-        archivo_base = f"bloques_longitud_msm{msm_id}_probe{pid}.csv"
+        archivo_cons = _ruta(f"bloques_longitud_consolidado_msm{msm_id}_probe{pid}.csv")
+        archivo_base = _ruta(f"bloques_longitud_msm{msm_id}_probe{pid}.csv")
         if usar_sin_consolidar:
             archivo = archivo_base
         elif os.path.exists(archivo_cons):
@@ -304,7 +316,7 @@ def cargar_cortes_sonda(msm_id: int, pid: str, intervalo_s: int, min_ciclos: int
     intervalo y tipo = "LOCAL" si ningún traceroute del corte pasó de 'max_saltos_local' hops (falla de
     la sonda o de su red local, no del camino) o "RED" en otro caso.
     """
-    ruta = f"tramos_msm{msm_id}_probe{pid}.csv"
+    ruta = _ruta(f"tramos_msm{msm_id}_probe{pid}.csv")
     if not os.path.exists(ruta):
         if not solo_breves:
             print(f"[ADVERTENCIA] Sonda {pid}: no se encontró {ruta}; no se pueden calcular sus cortes sin alcance.")
@@ -338,7 +350,7 @@ def cargar_cortes_sonda(msm_id: int, pid: str, intervalo_s: int, min_ciclos: int
 
 def cargar_huecos(msm_id: int, pid: str) -> list:
     """Huecos de datos de una sonda [(inicio, fin)] desde huecos_msm<m>_probe<p>.csv (None si no existe)."""
-    ruta = f"huecos_msm{msm_id}_probe{pid}.csv"
+    ruta = _ruta(f"huecos_msm{msm_id}_probe{pid}.csv")
     if not os.path.exists(ruta):
         return None
     h = pd.read_csv(ruta)
@@ -1548,6 +1560,10 @@ def main():
                     help="Se marca un camino cuyo RTT mediano supera N veces el de referencia (default 2)")
     ap.add_argument("--ref-rtt", choices=["mediana", "min"], default="mediana",
                     help="Referencia de RTT: mediana (default) o mínimo de los RTT de los caminos principales de las OTRAS sondas")
+    ap.add_argument("-d", "--dir", default=None,
+                    help="Carpeta con los CSV de verifica_caminos.py (default: path_<measurement> si existe; si no, la carpeta actual)")
+    ap.add_argument("--salida", default=None,
+                    help="Carpeta para los CSV y el visor de la comparativa (default: la misma carpeta de datos)")
     ap.add_argument("--html", default=None, help="Ruta del visor HTML (default visor_comparativa_msm<id>.html)")
     ap.add_argument("--min-horas-visor", type=float, default=1.0,
                     help="El visor HTML solo dibuja ventanas de coincidencia de al menos N horas (default 1.0; CSV y CLI no se filtran)")
@@ -1561,6 +1577,13 @@ def main():
     args = ap.parse_args()
 
     msm_id, probe_ids = args.measurement, [str(p) for p in args.probes]
+    global DIR_DATOS, DIR_SALIDA
+    DIR_DATOS = args.dir or (f"path_{msm_id}" if os.path.isdir(f"path_{msm_id}") else ".")
+    if not os.path.isdir(DIR_DATOS):
+        ap.error(f"la carpeta de datos '{DIR_DATOS}' no existe")
+    DIR_SALIDA = args.salida or DIR_DATOS
+    os.makedirs(DIR_SALIDA, exist_ok=True)
+    print(f"[INFO] CSV de entrada: '{DIR_DATOS}' | salida de la comparativa: '{DIR_SALIDA}'")
     intervalo_s = args.intervalo_s or estimar_intervalo_s(msm_id, probe_ids)
     frames, metadatos, target_global = cargar_bloques_sondas(msm_id, probe_ids, args.usar_sin_consolidar, not args.sin_api)
 
@@ -1620,7 +1643,7 @@ def main():
         df_n = calcular_intersecciones_temporales(
             df_all, col, target_global, args.min_horas, args.tolerancia_seg, intervalo_s, rangos, huecos_por_sonda)
         niveles_df[nombre] = df_n
-        ruta = f"comparativa_{nombre}_msm{msm_id}.csv"
+        ruta = _ruta_sal(f"comparativa_{nombre}_msm{msm_id}.csv")
         df_n.to_csv(ruta, index=False, encoding="utf-8")
         imprimir_ranking_cli(df_n, titulo, msm_id, target_global, total)
         print(f" [OK] CSV {nombre} exportado en: {ruta}")
@@ -1628,7 +1651,7 @@ def main():
     cortes_cmp = {p: c for p, c in cortes_por_sonda.items() if p not in sondas_destino}
     df_ev = calcular_eventos(df_cmp, cortes_cmp, args.tolerancia_seg, intervalo_s=intervalo_s, lag_ciclos=args.lag_eventos_ciclos)
     df_ev, grupos_rec = agrupar_eventos_recurrentes(df_ev, args.min_rep_recurrente)
-    ruta_ev = f"comparativa_eventos_msm{msm_id}.csv"
+    ruta_ev = _ruta_sal(f"comparativa_eventos_msm{msm_id}.csv")
     if not df_ev.empty:
         df_ev.drop(columns=["_trans", "_sin_cambio"]).to_csv(ruta_ev, index=False, encoding="utf-8")
     imprimir_eventos_cli(df_ev, msm_id, total, grupos_rec)
@@ -1637,12 +1660,12 @@ def main():
     df_rtt = calcular_rtt_elevado(df_cmp, args.factor_rtt, args.ref_rtt)
     imprimir_rtt_cli(df_rtt, msm_id, args.factor_rtt, args.ref_rtt)
     if not df_rtt.empty:
-        ruta_rtt = f"comparativa_rtt_msm{msm_id}.csv"
+        ruta_rtt = _ruta_sal(f"comparativa_rtt_msm{msm_id}.csv")
         df_rtt.to_csv(ruta_rtt, index=False, encoding="utf-8")
         print(f" [OK] CSV RTT exportado en: {ruta_rtt}")
 
     df_c = calcular_cortes_simultaneos(cortes_por_sonda, args.tolerancia_seg, 0.0)
-    ruta_c = f"comparativa_cortes_msm{msm_id}.csv"
+    ruta_c = _ruta_sal(f"comparativa_cortes_msm{msm_id}.csv")
     df_c.to_csv(ruta_c, index=False, encoding="utf-8")
     imprimir_cortes_cli(df_c, cortes_por_sonda, intervalo_s, msm_id)
     print(f" [OK] CSV cortes exportado en: {ruta_c}\n")
@@ -1663,7 +1686,7 @@ def main():
         print(LINEA)
 
     if not args.sin_html:
-        ruta_html = args.html or f"visor_comparativa_msm{msm_id}.html"
+        ruta_html = args.html or _ruta_sal(f"visor_comparativa_msm{msm_id}.html")
         tokens = {t for c in df_pre["camino_exacto"] for t in c.split(" -> ")}
         owners = obtener_owners_asn(sorted(tokens), not args.sin_api)
         datos = construir_datos_visor(msm_id, target_global, metadatos, df_pre, cortes_por_sonda,
