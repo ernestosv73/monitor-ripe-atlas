@@ -622,6 +622,57 @@ def calcular_eventos(df_all, cortes_por_sonda, tolerancia_seg, col="camino_sin_o
     return pd.DataFrame(filas)
 
 
+MIN_REP_RECURRENTE = 3   # un cambio idéntico (mismas sondas, mismo par de caminos) repetido >= N veces se agrupa
+
+
+def agrupar_eventos_recurrentes(df_ev, min_rep: int = MIN_REP_RECURRENTE):
+    """
+    Agrupa eventos multi-sonda con la misma forma: mismas sondas y mismo par de caminos N2 (sin importar el sentido),
+    p. ej. el ida y vuelta de un flap. Agrega la columna 'recurrente' (R1, R2, ... o '') y devuelve la lista de grupos.
+    """
+    if df_ev is None or df_ev.empty:
+        return df_ev, []
+    claves = {}
+    for i, e in df_ev.iterrows():
+        if e["n_cambian"] < 2:
+            continue
+        k = frozenset((t["probe"], frozenset((t["de"], t["a"]))) for t in e["_trans"])
+        claves.setdefault(k, []).append(i)
+    df_ev = df_ev.copy()
+    df_ev["recurrente"] = ""
+    grupos = []
+    for k, idx in sorted(claves.items(), key=lambda kv: df_ev.loc[kv[1][0], "inicio"]):
+        if len(idx) < min_rep:
+            continue
+        gid = f"R{len(grupos) + 1}"
+        df_ev.loc[idx, "recurrente"] = gid
+        sub = df_ev.loc[idx]
+        grupos.append({
+            "id": gid, "n": len(idx), "eventos": list(sub["evento_id"]),
+            "primero": sub["inicio"].iloc[0], "ultimo": sub["inicio"].iloc[-1],
+            "sondas": sub["sondas_cambian"].iloc[0], "ejemplo": sub["detalle"].iloc[0],
+        })
+    return df_ev, grupos
+
+
+def identificar_sondas_destino(df_pre) -> dict:
+    """
+    Sondas cuyo AS de origen es el AS del destino (p. ej. una sonda dentro de la red del target).
+    AS del destino = último token más frecuente (ponderado por ciclos); origen de cada sonda = primer token
+    que más ciclos ocupa. Esas sondas son una referencia, no un camino comparable: devuelve {probe_id: AS}.
+    """
+    ult, orig = {}, {}
+    for _, r in df_pre.iterrows():
+        toks = r["camino_exacto"].split(" -> ")
+        ult[toks[-1]] = ult.get(toks[-1], 0) + int(r["ciclos"])
+        orig.setdefault(r["probe_id"], {})
+        orig[r["probe_id"]][toks[0]] = orig[r["probe_id"]].get(toks[0], 0) + int(r["ciclos"])
+    if not ult:
+        return {}
+    as_destino = max(ult, key=ult.get)
+    return {p: as_destino for p, d in orig.items() if max(d, key=d.get) == as_destino}
+
+
 def calcular_cortes_simultaneos(cortes_por_sonda, tolerancia_seg, min_horas):
     tol = pd.Timedelta(seconds=tolerancia_seg)
     orden = lambda x: int(x) if str(x).isdigit() else 0
@@ -728,7 +779,7 @@ def imprimir_ranking_cli(df_r, titulo, msm_id, target_global, total_sondas):
         print(" * [SALTOS_CIEGOS]: camino de 2 tokens con >=50% de ciclos con saltos sin respuesta; el upstream no es visible.")
 
 
-def imprimir_eventos_cli(df_ev, msm_id, total_sondas):
+def imprimir_eventos_cli(df_ev, msm_id, total_sondas, grupos_rec=None):
     print("\n" + LINEA)
     print(f" EVENTOS SIMULTÁNEOS (CAMBIOS DE CAMINO TRONCAL N2 Y CORTES SIN ALCANCE) | MSM ID: {msm_id} | SONDAS: {total_sondas}")
     print(LINEA)
@@ -740,7 +791,17 @@ def imprimir_eventos_cli(df_ev, msm_id, total_sondas):
     locales = df_ev[df_ev["n_cambian"] < 2]
     if multi.empty:
         print(" (No hay eventos con 2 o más sondas)")
+    if grupos_rec:
+        print(f" EVENTOS RECURRENTES (misma forma repetida >= {MIN_REP_RECURRENTE} veces; se listan abajo de forma compacta): {len(grupos_rec)} grupo(s)")
+        for g in grupos_rec:
+            print(f"   {g['id']:<4} x{g['n']:<3} | {g['primero']} -> {g['ultimo']} | sondas: {g['sondas']}")
+            print(f"        ejemplo: {g['ejemplo']}")
+            print(f"        eventos: {', '.join(g['eventos'])}")
+        print(SEP)
     for _, e in multi.iterrows():
+        if e.get("recurrente"):
+            print(f" {e['evento_id']:<3} | {e['inicio']} | {e['n_cambian']}/{e['n_activas']} sondas cambian | [{e['recurrente']}] sondas: {e['sondas_cambian']}")
+            continue
         print(f" {e['evento_id']:<3} | {e['inicio']} | {e['n_cambian']}/{e['n_activas']} sondas cambian")
         for t in e["_trans"]:
             nota = "  [upstream N3 sin cambio]" if t["de3"] == t["a3"] and SIN_ALCANCE not in (t["de"], t["a"]) \
@@ -840,14 +901,26 @@ def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, d
                 "sin": [[p, u] for p, u in e["_sin_cambio"]],
                 "dest2": e["destino_comun_troncal"], "dest3": e["destino_comun_upstream"],
             })
+    # origen de cada sonda = primer token que más tiempo ocupa en sus caminos (no el de un tramo alterno aislado)
+    origen_sondas, origen_pais = {}, {}
+    for s in sondas:
+        dur = {}
+        for b in s["bloques"]:
+            tk = b["ex"].split(" -> ")[0]
+            dur[tk] = dur.get(tk, 0) + (b["t1"] - b["t0"])
+        if not dur:
+            continue
+        o = max(dur, key=dur.get)
+        origen_sondas.setdefault(o, []).append(s["id"])
+        if s["meta"]["pais"] not in ("", "-"):
+            origen_pais.setdefault(o, s["meta"]["pais"])
     tmin = min(b["t0"] for s in sondas for b in s["bloques"])
     tmax = max(b["t1"] for s in sondas for b in s["bloques"])
     return {
         "msm": msm_id, "target": target, "intervalo_s": intervalo_s, "tmin": tmin, "tmax": tmax,
         "sondas": sondas, "n2": _datos_nivel_visor(df_troncal, min_horas_visor), "n3": _datos_nivel_visor(df_upstream, min_horas_visor),
         "min_horas_visor": min_horas_visor, "eventos": eventos, "owners": owners or {},
-        "origen_pais": {tk: s["meta"]["pais"] for s in sondas for tk in {b["ex"].split(" -> ")[0] for b in s["bloques"]}
-                        if s["meta"]["pais"] not in ("", "-")},
+        "origen_sondas": origen_sondas, "origen_pais": origen_pais,
     }
 
 
@@ -1066,17 +1139,19 @@ function renderGraph(W){
   if(hl) edgeKeys.forEach(k=>{ const v=hl[k]; if(!v) return; const [a,b]=G.edges[k]; o+=`<path d="${path(a,b)}" fill="none" stroke="#f59e0b" stroke-opacity=".92" stroke-width="${sw(v,hmax)}" stroke-linecap="round"><title>${esc(a)} → ${esc(b)} · ${hours(v)}</title></path>`; });
   G.nodes.forEach(n=>{ const x=X(G.lay[n]), y=Y(n), isO=G.orig.has(n), isD=G.dest.has(n), isI=n.startsWith('IXP');
     const tot=Object.keys(G.edges).filter(k=>k.startsWith(n+'|')||k.endsWith('|'+n)).reduce((s,k)=>s+(base[k]||0),0);
-    const r=Math.min(isD?14:isO?11:5+8*Math.sqrt(tot/(2*wmax)),14), cc=isO?D.origen_pais[n]:null;
-    const fill=isD?'#16a34a':isO?(cc?ccColor(cc):'#2563eb'):isI?'#7c3aed':'#64748b';
+    const r=Math.min(isD?14:isO?11:5+8*Math.sqrt(tot/(2*wmax)),14), cc=D.origen_pais[n]||null, pr=D.origen_sondas[n]||[];
+    const fill=isD?'#16a34a':isO?(cc?ccColor(cc):'#2563eb'):isI?'#7c3aed':'#64748b', prTxt=pr.join(', '), prS=prTxt.length>34?prTxt.slice(0,33)+'…':prTxt;
     const on=!(hl||hl2)||nodeHl.has(n), ow=D.owners[n]||'', owt=ow.length>30?ow.slice(0,29)+'…':ow;
-    const tipTxt=`${n}${ow?' · '+ow:''}${cc?' · país de la sonda: '+(CN[cc]||cc):''}`;
+    const tipTxt=`${n}${ow?' · '+ow:''}${cc?' · país de la sonda: '+(CN[cc]||cc):''}${pr.length?' · sondas de origen: '+prTxt:''}`;
     o+=`<g><title>${esc(tipTxt)}</title><circle cx="${x}" cy="${y}" r="${r}" fill="${fill}" fill-opacity="${on?1:.25}" ${nodeHl.has(n)?'stroke="#f59e0b" stroke-width="3"':''}/>`+
        (cc? `<text x="${x}" y="${y+3}" text-anchor="middle" font-size="8" font-weight="700" fill="#fff" fill-opacity="${on?1:.4}" pointer-events="none">${esc(cc)}</text>`:'');
     const op=on?1:.35;
-    if(isO){ o+=(owt?`<text x="${x-r-6}" y="${y-5}" text-anchor="end" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+
-                `<text x="${x-r-6}" y="${y+7}" text-anchor="end" font-size="10.5" font-weight="700" fill="#1c2330" fill-opacity="${op}">${esc(n)}</text></g>`; }
+    if(isO && !isD){ o+=(owt?`<text x="${x-r-6}" y="${y-9}" text-anchor="end" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+
+                `<text x="${x-r-6}" y="${y+2}" text-anchor="end" font-size="10.5" font-weight="700" fill="#1c2330" fill-opacity="${op}">${esc(n)}</text>`+
+                (prS?`<text x="${x-r-6}" y="${y+13}" text-anchor="end" font-size="9" font-weight="600" fill="#1d4ed8" fill-opacity="${op}">sonda${pr.length>1?'s':''}: ${esc(prS)}</text>`:'')+`</g>`; }
     else { o+=`<text x="${x}" y="${y-r-4}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1c2330" fill-opacity="${op}">${esc(n)}</text>`+
-              (owt?`<text x="${x}" y="${y-r-15}" text-anchor="middle" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+`</g>`; } });
+              (owt?`<text x="${x}" y="${y-r-15}" text-anchor="middle" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+
+              (isD&&prS?`<text x="${x}" y="${y+r+12}" text-anchor="middle" font-size="9" font-weight="600" fill="#1d4ed8" fill-opacity="${op}">origen de sonda${pr.length>1?'s':''}: ${esc(prS)}</text>`:'')+`</g>`; } });
   gs.innerHTML=o;
 }
 
@@ -1201,6 +1276,10 @@ def main():
     ap.add_argument("--min-horas-visor", type=float, default=1.0,
                     help="El visor HTML solo dibuja ventanas de coincidencia de al menos N horas (default 1.0; CSV y CLI no se filtran)")
     ap.add_argument("--sin-html", action="store_true", help="No generar el visor HTML")
+    ap.add_argument("--incluir-sondas-destino", action="store_true",
+                    help="No excluir de ventanas y eventos las sondas cuyo AS de origen es el AS del destino")
+    ap.add_argument("--min-rep-recurrente", type=int, default=MIN_REP_RECURRENTE,
+                    help="Repeticiones mínimas para agrupar eventos idénticos (default 3)")
     ap.add_argument("--usar-sin-consolidar", action="store_true", help="Leer bloques_longitud_*.csv en lugar del consolidado")
     ap.add_argument("--sin-api", action="store_true", help="No consultar RIPE Atlas / RIPEstat (metadatos de sondas)")
     args = ap.parse_args()
@@ -1227,8 +1306,15 @@ def main():
         partes.append(restar_cortes(df, cortes))
     df_pre = pd.concat(pre, ignore_index=True)      # bloques completos (para eventos y resumen)
     df_all = pd.concat(partes, ignore_index=True)   # bloques sin los cortes (para ventanas)
+    sondas_destino = {} if args.incluir_sondas_destino else identificar_sondas_destino(df_pre)
+    for p, a in sondas_destino.items():
+        print(f"[INFO] Sonda {p}: su origen es {a}, el AS del destino -> sonda de referencia, se excluye de ventanas y eventos "
+              f"(use --incluir-sondas-destino para incluirla).")
+    if sondas_destino:
+        df_all = df_all[~df_all["probe_id"].isin(sondas_destino)].reset_index(drop=True)
+    df_cmp = df_pre[~df_pre["probe_id"].isin(sondas_destino)].reset_index(drop=True)   # df_pre sin sondas de referencia
     total = df_all["probe_id"].nunique()
-    rangos = {pid: (g["dt_inicio"].min(), g["dt_fin_ef"].max()) for pid, g in df_pre.groupby("probe_id")}
+    rangos = {pid: (g["dt_inicio"].min(), g["dt_fin_ef"].max()) for pid, g in df_cmp.groupby("probe_id")}
 
     imprimir_tabla_sondas_cli(metadatos, msm_id, target_global)
     imprimir_resumen_sondas(df_pre, cortes_por_sonda, plegadas, intervalo_s)
@@ -1248,11 +1334,13 @@ def main():
         imprimir_ranking_cli(df_n, titulo, msm_id, target_global, total)
         print(f" [OK] CSV {nombre} exportado en: {ruta}")
 
-    df_ev = calcular_eventos(df_pre, cortes_por_sonda, args.tolerancia_seg)
+    cortes_cmp = {p: c for p, c in cortes_por_sonda.items() if p not in sondas_destino}
+    df_ev = calcular_eventos(df_cmp, cortes_cmp, args.tolerancia_seg)
+    df_ev, grupos_rec = agrupar_eventos_recurrentes(df_ev, args.min_rep_recurrente)
     ruta_ev = f"comparativa_eventos_msm{msm_id}.csv"
     if not df_ev.empty:
         df_ev.drop(columns=["_trans", "_sin_cambio"]).to_csv(ruta_ev, index=False, encoding="utf-8")
-    imprimir_eventos_cli(df_ev, msm_id, total)
+    imprimir_eventos_cli(df_ev, msm_id, total, grupos_rec)
     print(f" [OK] CSV eventos exportado en: {ruta_ev}")
 
     df_c = calcular_cortes_simultaneos(cortes_por_sonda, args.tolerancia_seg, 0.0)
@@ -1278,6 +1366,9 @@ def main():
     print("  * Los eventos se detectan sobre el camino troncal (N2); '[upstream N3 sin cambio]' marca cambios previos al upstream.")
     print("  * Las alternas que son el principal con algún token menos, mismos hops y >=50% ciegos se tratan")
     print("    como silencio del principal (columna 'Alternas plegadas').")
+    print("  * Eventos recurrentes (R#): mismas sondas y mismo par de caminos N2 repetidos; en el CSV de eventos van en la columna 'recurrente'.")
+    if sondas_destino:
+        print(f"  * Sondas de referencia (origen = AS del destino) excluidas de ventanas y eventos: {', '.join(sorted(sondas_destino))}.")
     print("  * Los eventos de pocos ciclos (transitorios) no están en los bloques y no se muestran aquí.")
 
 
