@@ -1184,8 +1184,8 @@ header h1{font-size:15px;margin:0;font-weight:600} header span{opacity:.75;font-
 #main{flex:none;height:1040px;display:flex;gap:8px;padding:8px}
 #center{flex:1;min-width:0}
 #right{width:600px;display:flex;flex-direction:column;gap:8px;min-height:0}
-#sum{flex:0 1 52%}
-#evp{flex:1}
+#sum{flex:0 1 34%}
+#evp,#rttp{flex:1 1 0;min-height:170px}
 .cols{display:grid;grid-template-columns:1fr 1fr;height:100%}
 .cols>div{overflow:auto;border-right:1px solid #e3e6eb;padding:4px}
 .cols>div:last-child{border-right:0}
