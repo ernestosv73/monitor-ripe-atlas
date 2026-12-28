@@ -1,5 +1,8 @@
 import argparse
+import glob
 import json
+import os
+import re
 import sys
 from collections import Counter
 from itertools import groupby
@@ -768,12 +771,86 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
     return df_tramos, df_bloques, df_bloques_cons, df_sin_destino
 
 
+def buscar_json_sonda(msm_id, probe_id, carpeta="."):
+    """Busca traceroutes_msm<msm>_prb<probe>_all_*.json (el * es la fecha de descarga, variable).
+    Admite un prefijo antes de 'traceroutes_' (p. ej. 'f0ede8d0-'). Si hay varios, usa el de descarga más
+    reciente (por la fecha del nombre; si no se puede leer, por fecha de modificación)."""
+    patron = os.path.join(carpeta, f"*traceroutes_msm{msm_id}_prb{probe_id}_all_*.json")
+    candidatos = glob.glob(patron)
+    if not candidatos:
+        return None
+
+    def clave(ruta):
+        m = re.search(r"_all_(\d{8}T\d{6})", os.path.basename(ruta))
+        return (m.group(1) if m else "", os.path.getmtime(ruta))
+
+    candidatos.sort(key=clave)
+    if len(candidatos) > 1:
+        print(f"[INFO] Sonda {probe_id}: {len(candidatos)} archivos coinciden; se usa el más reciente: "
+              f"{os.path.basename(candidatos[-1])}")
+    return candidatos[-1]
+
+
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Verificación de caminos AS/IXP a partir del JSON de Path Analysis.")
-    ap.add_argument("ruta_json", help="archivo .json exportado de Path Analysis")
+    ap = argparse.ArgumentParser(
+        description="Verificación de caminos AS/IXP a partir del JSON de Path Analysis. "
+                    "Lote: verifica_caminos.py -m <measurement> -p <probe> [<probe> ...]  "
+                    "(busca traceroutes_msm<m>_prb<p>_all_*.json). También acepta un archivo .json directo.")
+    ap.add_argument("ruta_json", nargs="*", help="(opcional) archivo(s) .json exportado(s) de Path Analysis")
+    ap.add_argument("-m", "--measurement", type=int, default=None, help="Measurement ID (modo lote)")
+    ap.add_argument("-p", "--probes", nargs="+", default=None, help="Probe IDs separados por espacio (modo lote)")
+    ap.add_argument("-d", "--dir", default=".", help="carpeta donde buscar los .json (default: carpeta actual)")
     ap.add_argument(
         "--intervalo-s", type=int, default=None,
         help="intervalo entre ciclos en segundos (por defecto se estima con la mediana de los timestamps)",
     )
     args = ap.parse_args()
-    verificar_caminos(args.ruta_json, args.intervalo_s)
+
+    if bool(args.measurement) != bool(args.probes):
+        ap.error("-m y -p se usan juntos")
+    if not args.ruta_json and not args.measurement:
+        ap.error("indique -m <measurement> -p <probes...> o la ruta de un .json")
+
+    trabajos = [(None, r) for r in args.ruta_json]      # (probe_id, ruta)
+    faltan = []
+    if args.measurement:
+        vistos = set()
+        for pid in args.probes:
+            pid = str(pid)
+            if pid in vistos:
+                continue
+            vistos.add(pid)
+            ruta = buscar_json_sonda(args.measurement, pid, args.dir)
+            if ruta:
+                trabajos.append((pid, ruta))
+            else:
+                faltan.append(pid)
+                print(f"[ADVERTENCIA] Sonda {pid}: no se encontró traceroutes_msm{args.measurement}_prb{pid}_all_*.json en '{args.dir}'")
+
+    resultados = []   # (probe, estado, detalle)
+    for pid, ruta in trabajos:
+        print("\n" + "#" * 122)
+        print(f"# PROCESANDO {'sonda ' + pid + ' | ' if pid else ''}{os.path.basename(ruta)}")
+        print("#" * 122)
+        try:
+            verificar_caminos(ruta, args.intervalo_s)
+            resultados.append((pid or os.path.basename(ruta), "OK", ""))
+        except Exception as e:   # una sonda con problemas no detiene el lote
+            print(f"[ERROR] {ruta}: {type(e).__name__}: {e}")
+            resultados.append((pid or os.path.basename(ruta), "ERROR", f"{type(e).__name__}: {e}"))
+    for pid in faltan:
+        resultados.append((pid, "SIN ARCHIVO", "no se encontró el .json"))
+
+    if len(resultados) > 1 or faltan:
+        print("\n" + "=" * 122)
+        print(" RESUMEN DEL LOTE")
+        print("=" * 122)
+        for pid, est, det in resultados:
+            print(f" {pid:<14} | {est:<11} | {det}")
+        print("=" * 122)
+        if args.measurement:
+            ok = [r[0] for r in resultados if r[1] == "OK"]
+            if ok:
+                print(f" Siguiente paso: python3 comparar_caminos_sondas.py -m {args.measurement} -p {' '.join(ok)}")
+    if any(r[1] != "OK" for r in resultados):
+        sys.exit(1)
