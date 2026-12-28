@@ -732,6 +732,79 @@ def detectar_bucle(path: list) -> bool:
     return len(cola) >= MIN_RESP_BUCLE and len(set(cola)) <= 2
 
 
+def _toks(camino: str) -> list:
+    return [t for t in str(camino).split(" -> ") if t]
+
+
+def _es_subsecuencia(corta: list, larga: list) -> bool:
+    """corta es subsecuencia propia de larga (mismo primer y último token, menos tokens)."""
+    if not (0 < len(corta) < len(larga)) or corta[0] != larga[0] or corta[-1] != larga[-1]:
+        return False
+    it = iter(larga)
+    return all(t in it for t in corta)
+
+
+def _ixp_interior_de_mas(con_ixp: list, sin_ixp: list) -> bool:
+    """con_ixp es sin_ixp más UN token IXP interior."""
+    return len(con_ixp) == len(sin_ixp) + 1 and any(
+        t.startswith("IXP:") and 0 < k < len(con_ixp) - 1 and con_ixp[:k] + con_ixp[k + 1:] == sin_ixp
+        for k, t in enumerate(con_ixp)
+    )
+
+
+def canonizar_caminos(df_ciclos: pd.DataFrame, min_frac_ciegos: float = 0.5) -> dict:
+    """
+    Caminos equivalentes a nivel de ciclo (misma cantidad de hops): una variante es la misma ruta que otra más
+    frecuente cuando solo difiere por un hop silencioso, es decir:
+      - R1: la variante X es el camino Y sin UN token interior (mismo primer y último token) y X es mayormente ciega, o
+      - R2: X es Y con UN token IXP interior de más (un hop que a veces responde con la IP del IXP) e Y es mayormente ciego.
+    Se reasignan los ciclos de X a Y antes de armar tramos y bloques; así los parpadeos entre variantes no cortan los
+    bloques. Devuelve {(camino_X, saltos): camino_Y}. Los ciclos sin alcance no se tocan.
+    """
+    r = df_ciclos[df_ciclos["alcanzado"]]
+    if r.empty:
+        return {}
+    est = r.groupby(["as_ixp_path", "saltos"]).agg(n=("datetime", "size"), ciegos=("tiene_saltos_ciegos", "mean"))
+    items = [(p, int(s), int(v.n), float(v.ciegos)) for (p, s), v in est.iterrows()]
+    mapa = {}
+    for px, sx, nx, cx in items:
+        tx, mejor = _toks(px), None
+        for py, sy, ny, cy in items:
+            if sy != sx or py == px or ny <= nx:
+                continue
+            ty = _toks(py)
+            r1 = cx >= min_frac_ciegos and len(ty) == len(tx) + 1 and _es_subsecuencia(tx, ty)
+            r2 = cy >= min_frac_ciegos and _ixp_interior_de_mas(tx, ty)
+            if (r1 or r2) and (mejor is None or ny > mejor[1]):
+                mejor = (py, ny)
+        if mejor:
+            mapa[(px, sx)] = mejor[0]
+    for k in list(mapa):          # resolver cadenas X -> Y -> Z
+        y, vistos = mapa[k], {k[0]}
+        while (y, k[1]) in mapa and y not in vistos:
+            vistos.add(y)
+            y = mapa[(y, k[1])]
+        mapa[k] = y
+    return mapa
+
+
+def agregar_rtt(df: pd.DataFrame, df_ciclos: pd.DataFrame, col_camino: str) -> pd.DataFrame:
+    """RTT mediano al destino (ms) de cada fila: ciclos alcanzados dentro de [inicio, fin] con ese camino."""
+    if df.empty:
+        df["rtt_mediano_ms"] = pd.Series(dtype=float)
+        return df
+    c = df_ciclos[df_ciclos["alcanzado"] & df_ciclos["rtt_destino"].notna() & (df_ciclos["rtt_destino"] > 0)]
+    t = pd.to_datetime(c["datetime"]).values
+    vals = []
+    for _, f in df.iterrows():
+        m = (t >= pd.Timestamp(f["inicio"]).to_datetime64()) & (t <= pd.Timestamp(f["fin"]).to_datetime64()) \
+            & (c["as_ixp_path"].values == f[col_camino])
+        v = c["rtt_destino"].values[m]
+        vals.append(round(float(pd.Series(v).median()), 2) if len(v) else None)
+    df["rtt_mediano_ms"] = vals
+    return df
+
+
 def calcular_huecos(df_ciclos: pd.DataFrame, intervalo_s: int) -> pd.DataFrame:
     """Huecos de datos: pares de registros consecutivos separados por > 1,5 intervalos (ciclos sin traza)."""
     t = pd.to_datetime(df_ciclos["datetime"]).reset_index(drop=True)
@@ -789,6 +862,14 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
         )
 
     df_ciclos = pd.DataFrame(registros_ciclos)
+    df_ciclos["rtt_destino"] = pd.to_numeric(df_ciclos["rtt_destino"], errors="coerce")
+    df_ciclos["as_ixp_path_orig"] = df_ciclos["as_ixp_path"]
+    mapa_equiv = canonizar_caminos(df_ciclos)
+    if mapa_equiv:
+        df_ciclos["as_ixp_path"] = [
+            mapa_equiv.get((p, s), p) if a else p
+            for p, s, a in zip(df_ciclos["as_ixp_path"], df_ciclos["saltos"], df_ciclos["alcanzado"])
+        ]
     saltos_validos = df_ciclos[df_ciclos["alcanzado"]]["saltos"]
     if not saltos_validos.empty:
         saltos_modales = Counter(saltos_validos).most_common(1)[0][0]
@@ -829,6 +910,9 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
                 "persistencia": persistencia,
                 "hops_ciegos_estructurales": ",".join(str(h) for h in sorted(hops_estructurales)),
                 "ciclos_bucle": int(grupo["bucle"].sum()),
+                "ciclos_reasignados": int((grupo["as_ixp_path"] != grupo["as_ixp_path_orig"]).sum()),
+                "rtt_mediano_ms": (round(float(grupo["rtt_destino"][grupo["rtt_destino"] > 0].median()), 2)
+                                   if alcanzado and (grupo["rtt_destino"] > 0).any() else None),
             }
         )
 
@@ -839,6 +923,8 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
     df_bloques_cons = construir_bloques_consolidados(df_bloques)
     df_bloques_cons = agregar_cobertura(df_bloques_cons, df_ciclos, intervalo_s, "frac_ciegos", True)
     df_sin_destino = construir_bloques_sin_destino(df_tramos)
+    df_bloques = agregar_rtt(df_bloques, df_ciclos, "camino")
+    df_bloques_cons = agregar_rtt(df_bloques_cons, df_ciclos, "camino")
 
     reg_global = len(df_ciclos)
     dur_global = (
@@ -879,6 +965,11 @@ def verificar_caminos(ruta_json: str, intervalo_s=None):
     df_huecos = calcular_huecos(df_ciclos, intervalo_s)
     ruta_huecos_csv = f"huecos_msm{msm_id}_probe{probe_id}.csv"
     df_huecos.to_csv(ruta_huecos_csv, index=False, encoding="utf-8")
+    if mapa_equiv:
+        est = df_ciclos[df_ciclos["alcanzado"]].groupby(["as_ixp_path_orig", "saltos"]).size()
+        print(f"\n CAMINOS EQUIVALENTES (variante con hop silencioso / IXP transparente, mismos hops): {len(mapa_equiv)} variante(s) reasignada(s)")
+        for (px, sx), py in sorted(mapa_equiv.items(), key=lambda kv: -int(est.get((kv[0][0], kv[0][1]), 0))):
+            print(f"   {int(est.get((px, sx), 0)):>5} ciclos | {sx} hops | {px}  ==>  {py}")
     n_bucle = int(df_ciclos["bucle"].sum())
     print(f"\n DATOS FALTANTES: {len(df_huecos)} hueco(s), {int(df_huecos['ciclos_faltantes'].sum()) if len(df_huecos) else 0} ciclo(s) sin traza | CSV: {ruta_huecos_csv}")
     if n_bucle:
