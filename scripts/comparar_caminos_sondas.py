@@ -1151,6 +1151,7 @@ def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, d
         if not dur:
             continue
         o = max(dur, key=dur.get)
+        s["origen"] = o
         origen_sondas.setdefault(o, []).append(s["id"])
         if s["meta"]["pais"] not in ("", "-"):
             origen_pais.setdefault(o, s["meta"]["pais"])
@@ -1208,6 +1209,7 @@ header h1{font-size:15px;margin:0;font-weight:600} header span{opacity:.75;font-
 .it .k{font-weight:700;font-size:12px}.it .t{padding:0 5px;border-radius:8px;background:#e8ecf2;font-size:10px}
 .it .t.PRINCIPAL{background:#d9f0dd}.it .t.ALTERNA{background:#fde0d0}.it .t.MIXTA{background:#e6dcf5}
 .it .p{font-size:11px;word-break:break-word;color:#243;margin-top:2px}
+.it .chg{padding:0 5px;border-radius:8px;font-size:10px;background:#fde8c8;color:#7a4a00;font-weight:600}.it .chg.est{background:#e8ecf2;color:#556}
 .cc{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:16px;padding:0 4px;border-radius:9px;color:#fff;font-size:10px;font-weight:700;margin-right:6px;vertical-align:middle}
 .it.rel{box-shadow:inset 4px 0 0 #c0392b;background:#fff5f3}
 .it.rel::after{content:'⟷ relacionado con la selección (mismo instante)';display:block;font-size:10px;color:#c0392b;margin-top:2px}
@@ -1268,6 +1270,11 @@ D.sondas.forEach(s => s.bloques.forEach(b => dur[b.ex] = (dur[b.ex]||0) + (b.t1-
 const paths = Object.keys(dur).sort((a,b)=>dur[b]-dur[a]);
 const color = {}; paths.forEach((p,i)=>{ const h=(i*137.508)%360, l=[52,62,45][i%3]; color[p]=`hsl(${h.toFixed(0)},62%,${l}%)`; });
 const pathProbes = {}; D.sondas.forEach(s => s.bloques.forEach(b => (pathProbes[b.ex] ||= new Set()).add(s.id)));
+// tokens de un camino con el AS de origen de la sonda como primer nodo: si el camino no lo contiene (p. ej. sale por un IXP
+// y el AS propio no responde), se antepone y esa primera arista se marca como "acceso" (punteada)
+const ACC = {};
+function ptok(s,b){ const tk=b.ex.split(' -> '); if(s.origen && !tk.includes(s.origen)){ ACC[s.origen+'|'+tk[0]]=1; return [s.origen,...tk]; } return tk; }
+function ptokP(p){ const sid=[...(pathProbes[p]||[])][0], s=D.sondas.find(q=>q.id===sid); return s? ptok(s,{ex:p}) : p.split(' -> '); }
 
 $('#sub').textContent = `Target ${D.target} · ${D.sondas.length} sondas · intervalo ${D.intervalo_s}s · ventanas ≥ ${D.min_horas_visor} h · ${fmt(D.tmin)} → ${fmt(D.tmax)}`;
 
@@ -1281,11 +1288,25 @@ $('#tbl').innerHTML = '<tr><th>PROBE ID</th><th>ASN Traza</th><th>ASN v4</th><th
   D.sondas.map(s => { const m=s.meta; return `<tr><td><b>${esc(m.probe_id)}</b></td><td>${esc(m.asn_traza)}</td><td>${esc(m.asn_v4)}</td><td>${esc(m.asn_v6)}</td><td>${ccBadge(m.pais)}${esc(CN[m.pais]||m.pais)}</td><td>${esc(m.owner)}</td></tr>`; }).join('');
 
 // ---- paneles de resumen
+// sondas de una coincidencia que cambian de camino en el borde de la ventana (entran o salen de él) frente a las que ya estaban en él
+function cambian(key,g){
+  const tol=D.intervalo_s*2000, cam=new Set(), est=new Set();
+  g.idx.forEach(i=>{ const w=D[key].ventanas[i]; w.p.forEach(pid=>{
+    const s=D.sondas.find(q=>q.id===pid); if(!s) return;
+    const bl=s.bloques.filter(b=>b[key]===g.camino && b.t1>=w.t0-tol && b.t0<=w.t1+tol).sort((a,b)=>a.t0-b.t0);
+    if(!bl.length) return; const t0=bl[0].t0, t1=bl[bl.length-1].t1;   // bloques contiguos del mismo camino de ese nivel
+    const entra=t0>=w.t0-tol && t0>D.tmin+tol, sale=t1<=w.t1+tol && t1<D.tmax-tol;
+    (entra||sale? cam : est).add(pid); }); });
+  est.forEach(p=>{ if(cam.has(p)) est.delete(p); });
+  return {cambian:[...cam], estables:[...est]};
+}
 function buildLevel(key, el){
   const L = D[key], box = $(el);
   L.resumen.forEach((g,i) => {
     const d = document.createElement('div'); d.className='it'; d.dataset.k = key+':'+i;
-    d.innerHTML = `<div class="h"><span class="k">${g.n}/${g.nd}</span><span class="t ${esc(g.tipo)}">${esc(g.tipo)}</span><span>${g.idx.length} vent.</span><b>${g.horas.toFixed(2)} h</b></div><div class="p">${esc(g.camino)}</div>`;
+    const ch=cambian(key,g), nch=ch.cambian.length;
+    const chTxt=nch? `${nch} cambia${nch>1?'n':''}` : 'sin cambios', chTip=(nch?`cambian al inicio o fin de la ventana: ${ch.cambian.join(', ')}`:'ninguna sonda cambia de camino en los bordes de la ventana')+(ch.estables.length?` · ya estaban en ese camino: ${ch.estables.join(', ')}`:'');
+    d.innerHTML = `<div class="h"><span class="k">${g.n}/${g.nd}</span><span class="t ${esc(g.tipo)}">${esc(g.tipo)}</span><span class="chg${nch?'':' est'}" title="${esc(chTip)}">${chTxt}</span><span>${g.idx.length} vent.</span><b>${g.horas.toFixed(2)} h</b></div><div class="p">${esc(g.camino)}</div>`;
     d.onclick = () => select({type:key, i});
     box.appendChild(d);
   });
@@ -1361,7 +1382,7 @@ $('#zout').onclick = () => { const c=(view[0]+view[1])/2, h=(view[1]-view[0]); s
 // ---- grafo de caminos (nodos = AS/IXP; layout fijo sobre todos los caminos, grosor según ventana visible)
 const G=(()=>{
   const nodes={}, edges={}, orig=new Set(), dest=new Set();
-  D.sondas.forEach(s=>s.bloques.forEach(b=>{ const tk=b.ex.split(' -> '); orig.add(tk[0]); dest.add(tk[tk.length-1]);
+  D.sondas.forEach(s=>s.bloques.forEach(b=>{ const tk=ptok(s,b); orig.add(s.origen||tk[0]); dest.add(tk[tk.length-1]);
     tk.forEach(t=>nodes[t]=1); for(let i=0;i<tk.length-1;i++) edges[tk[i]+'|'+tk[i+1]]=[tk[i],tk[i+1]]; }));
   const names=Object.keys(nodes), lay={}; names.forEach(n=>lay[n]=0);
   // aristas de retroceso (cierran un ciclo): DFS desde los orígenes; solo se excluyen del cálculo de columnas
@@ -1373,7 +1394,7 @@ const G=(()=>{
   for(let it=0;it<=names.length;it++){ let ch=false; fwd.forEach(([a,b])=>{ if(lay[b]<lay[a]+1){lay[b]=lay[a]+1;ch=true;} }); if(!ch) break; }
   const maxL=Math.max(...names.map(n=>lay[n])); dest.forEach(n=>lay[n]=maxL);
   const layers=[]; for(let l=0;l<=maxL;l++) layers.push(names.filter(n=>lay[n]===l));
-  const originOrder=probes.map(p=>D.sondas[rowOf[p]].bloques[0].ex.split(' -> ')[0]);
+  const originOrder=probes.map(p=>D.sondas[rowOf[p]].origen||D.sondas[rowOf[p]].bloques[0].ex.split(' -> ')[0]);
   layers[0].sort((a,b)=>{const ia=originOrder.indexOf(a), ib=originOrder.indexOf(b); return (ia<0?99:ia)-(ib<0?99:ib);});
   const pos={}; const setPos=()=>layers.forEach(L=>L.forEach((n,i)=>pos[n]=(i+.5)/L.length));
   setPos();
@@ -1383,7 +1404,7 @@ const G=(()=>{
 })();
 function edgeWeights(filterFn){ // horas por arista dentro de la vista, o bajo filtro
   const w={}; D.sondas.forEach(s=>s.bloques.forEach(b=>{ const a0=Math.max(b.t0,view[0]), a1=Math.min(b.t1,view[1]); if(a1<=a0) return;
-    const f=filterFn? filterFn(s,b,a0,a1):(a1-a0); if(!f) return; const tk=b.ex.split(' -> ');
+    const f=filterFn? filterFn(s,b,a0,a1):(a1-a0); if(!f) return; const tk=ptok(s,b);
     for(let i=0;i<tk.length-1;i++){ const k=tk[i]+'|'+tk[i+1]; w[k]=(w[k]||0)+f; } })); return w; }
 function renderGraph(W){
   const gs=$('#gsvg'), H=330, LMg=170, RMg=80, top=26, bot=14;
@@ -1394,11 +1415,11 @@ function renderGraph(W){
   // resaltados
   let hl=null, hl2=null;   // hl: aristas (después / seleccionadas), hl2: aristas (antes del evento)
   if(sel && (sel.type==='n2'||sel.type==='n3')){ const L=D[sel.type], g=L.resumen[sel.i], win=g.idx.map(i=>L.ventanas[i]); hl={};
-    D.sondas.forEach(s=>s.bloques.forEach(b=>{ win.forEach(w=>{ if(!w.p.includes(s.id)) return; if((sel.type==='n2'?b.n2:b.n3)!==g.camino) return; const a0=Math.max(b.t0,w.t0), a1=Math.min(b.t1,w.t1); if(a1-a0<D.intervalo_s*500) return; const tk=b.ex.split(' -> ');
+    D.sondas.forEach(s=>s.bloques.forEach(b=>{ win.forEach(w=>{ if(!w.p.includes(s.id)) return; if((sel.type==='n2'?b.n2:b.n3)!==g.camino) return; const a0=Math.max(b.t0,w.t0), a1=Math.min(b.t1,w.t1); if(a1-a0<D.intervalo_s*500) return; const tk=ptok(s,b);
       for(let i=0;i<tk.length-1;i++){ const k=tk[i]+'|'+tk[i+1]; hl[k]=(hl[k]||0)+(a1-a0); } }); })); }
-  else if(sel && sel.type==='path'){ hl={}; const tk=sel.p.split(' -> '); for(let i=0;i<tk.length-1;i++) hl[tk[i]+'|'+tk[i+1]]=dur[sel.p]; }
+  else if(sel && sel.type==='path'){ hl={}; const tk=ptokP(sel.p); for(let i=0;i<tk.length-1;i++) hl[tk[i]+'|'+tk[i+1]]=dur[sel.p]; }
   else if(sel && sel.type==='ev'){ const e=D.eventos[sel.i]; hl={}; hl2={};
-    D.sondas.forEach(s=>{ const tr=e.trans.find(q=>q.p===s.id); if(!tr) return; s.bloques.forEach(b=>{ const near=t=>Math.abs(t-e.t)<=300e3; const tk=b.ex.split(' -> ');
+    D.sondas.forEach(s=>{ const tr=e.trans.find(q=>q.p===s.id); if(!tr) return; s.bloques.forEach(b=>{ const near=t=>Math.abs(t-e.t)<=300e3; const tk=ptok(s,b);
       const tgt= near(b.t0)? hl : (near(b.t1)? hl2 : null); if(!tgt) return; for(let i=0;i<tk.length-1;i++){ const k=tk[i]+'|'+tk[i+1]; tgt[k]=(tgt[k]||0)+3600e3*24; } }); }); }
   const hmax=Math.max(1,...Object.values(hl||{}),...Object.values(hl2||{}));
   const sw=(v,m)=>1.2+11*Math.sqrt(v/m);
@@ -1407,9 +1428,9 @@ function renderGraph(W){
   const path=(a,b)=>{ const x1=X(G.lay[a]), y1=Y(a), x2=X(G.lay[b]), y2=Y(b), mx=(x1+x2)/2; return `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`; };
   const hours=v=>(v/3600e3).toFixed(1)+' h';
   edgeKeys.forEach(k=>{ const v=base[k]; if(!v) return; const [a,b]=G.edges[k]; const dim=hl||hl2;
-    o+=`<path d="${path(a,b)}" fill="none" stroke="#64748b" stroke-opacity="${dim?.12:.38}" stroke-width="${sw(v,wmax)}" stroke-linecap="round"><title>${esc(a)} → ${esc(b)} · ${hours(v)}</title></path>`; });
+    o+=`<path d="${path(a,b)}" fill="none" stroke="#64748b" stroke-opacity="${dim?.12:.38}" stroke-width="${sw(v,wmax)}" stroke-linecap="${ACC[k]?'butt':'round'}"${ACC[k]?' stroke-dasharray="7 5"':''}><title>${ACC[k]?'acceso (el AS de origen no aparece como hop en este camino): ':''}${esc(a)} → ${esc(b)} · ${hours(v)}</title></path>`; });
   if(hl2) edgeKeys.forEach(k=>{ const v=hl2[k]; if(!v) return; const [a,b]=G.edges[k]; o+=`<path d="${path(a,b)}" fill="none" stroke="#7c3aed" stroke-opacity=".9" stroke-width="${sw(v,hmax)}" stroke-dasharray="7 4"><title>antes del evento: ${esc(a)} → ${esc(b)}</title></path>`; });
-  if(hl) edgeKeys.forEach(k=>{ const v=hl[k]; if(!v) return; const [a,b]=G.edges[k]; o+=`<path d="${path(a,b)}" fill="none" stroke="#f59e0b" stroke-opacity=".92" stroke-width="${sw(v,hmax)}" stroke-linecap="round"><title>${esc(a)} → ${esc(b)} · ${hours(v)}</title></path>`; });
+  if(hl) edgeKeys.forEach(k=>{ const v=hl[k]; if(!v) return; const [a,b]=G.edges[k]; o+=`<path d="${path(a,b)}" fill="none" stroke="#f59e0b" stroke-opacity=".92" stroke-width="${sw(v,hmax)}" stroke-linecap="${ACC[k]?'butt':'round'}"${ACC[k]?' stroke-dasharray="7 5"':''}><title>${esc(a)} → ${esc(b)} · ${hours(v)}</title></path>`; });
   // columnas densas: etiquetas de intermedios a la derecha del nodo para que no se pisen
   const denso={}; G.layers.forEach(L=>{ const ys=L.map(n=>Y(n)).sort((a,b)=>a-b); let m=1e9; for(let i=1;i<ys.length;i++) m=Math.min(m,ys[i]-ys[i-1]); L.forEach(n=>denso[n]=m<30); });
   const rep=D.repetidos||{};
@@ -1432,11 +1453,11 @@ function renderGraph(W){
               (verOw?`<text x="${x}" y="${y-r-15}" text-anchor="middle" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+
               (isD&&prS?`<text x="${x}" y="${y+r+12}" text-anchor="middle" font-size="9" font-weight="600" fill="#1d4ed8" fill-opacity="${op}">origen de sonda${pr.length>1?'s':''}: ${esc(prS)}</text>`:'')+(denso[n]&&!isD?'':`</g>`); } });
   gs.innerHTML=o;
-  const gl=$('#gleg');
-  if(sel && sel.type==='ev'){ const sw=(st)=>`<svg width="34" height="10" style="vertical-align:middle;margin:0 4px"><line x1="1" x2="33" y1="5" y2="5" ${st} stroke-width="4" stroke-linecap="round"/></svg>`;
-    gl.style.display='block';
-    gl.innerHTML=`${sw('stroke="#f59e0b"')}<b>naranja continua</b>: camino al que pasa la sonda <b>después</b> del evento &nbsp;·&nbsp; ${sw('stroke="#7c3aed" stroke-dasharray="7 4"')}<b>punteada violeta</b>: camino que tenía <b>antes</b> del evento &nbsp;·&nbsp; si la sonda pasa a <i>SIN_ALCANCE</i> no hay camino «después» (ver el corte en su línea de tiempo)`; }
-  else { gl.style.display='none'; gl.innerHTML=''; }
+  const gl=$('#gleg'), lsw=(st)=>`<svg width="34" height="10" style="vertical-align:middle;margin:0 4px"><line x1="1" x2="33" y1="5" y2="5" ${st} stroke-width="4" stroke-linecap="round"/></svg>`;
+  const lp=[];
+  if(sel && sel.type==='ev') lp.push(`${lsw('stroke="#f59e0b"')}<b>naranja continua</b>: camino al que pasa la sonda <b>después</b> del evento &nbsp;·&nbsp; ${lsw('stroke="#7c3aed" stroke-dasharray="7 4"')}<b>punteada violeta</b>: camino que tenía <b>antes</b> del evento &nbsp;·&nbsp; si la sonda pasa a <i>SIN_ALCANCE</i> no hay camino «después» (ver el corte en su línea de tiempo)`);
+  if(Object.keys(ACC).some(k=>base[k])) lp.push(`${lsw('stroke="#94a3b8" stroke-dasharray="6 4"')}<b>punteada gris</b>: acceso de la sonda; su AS de origen no aparece como hop en ese camino y el primer hop con AS/IXP es el nodo al que llega la línea (no implica que el tráfico atraviese ese AS)`);
+  if(lp.length){ gl.style.display='block'; gl.innerHTML=lp.join('<br>'); } else { gl.style.display='none'; gl.innerHTML=''; }
   const gr=$('#grep'); const rk=Object.keys(rep);
   gr.style.display=rk.length?'block':'none';
   gr.textContent=rk.length? '↺ AS repetido dentro de un mismo camino (posible loop o interfaz mapeada a dos AS; las aristas de vuelta se dibujan igual): '+rk.map(t=>t+' (sondas '+rep[t].join(', ')+')').join('; ') : '';
