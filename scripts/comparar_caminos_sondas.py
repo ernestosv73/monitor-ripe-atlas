@@ -1235,6 +1235,7 @@ button{font:inherit;padding:1px 8px;border:1px solid #b8c0cc;border-radius:4px;b
    <div class="sub">Línea de tiempo de la medición · ventanas de coincidencia resaltadas</div>
    <svg id="tsvg" width="100%"></svg>
    <div class="sub">Grafo de caminos · grosor = horas acumuladas en la ventana visible · resaltado = coincidencia seleccionada</div>
+   <div id="gleg" class="sub" style="display:none;text-transform:none"></div>
    <svg id="gsvg" width="100%"></svg>
    <div id="grep" class="sub" style="display:none;color:#b91c1c"></div>
    <div class="sub">Línea de tiempo por sonda · <span style="color:#dc2626">▬</span> franja roja = RTT elevado respecto de las otras sondas (ver tooltip y CLI)</div>
@@ -1431,6 +1432,11 @@ function renderGraph(W){
               (verOw?`<text x="${x}" y="${y-r-15}" text-anchor="middle" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+
               (isD&&prS?`<text x="${x}" y="${y+r+12}" text-anchor="middle" font-size="9" font-weight="600" fill="#1d4ed8" fill-opacity="${op}">origen de sonda${pr.length>1?'s':''}: ${esc(prS)}</text>`:'')+(denso[n]&&!isD?'':`</g>`); } });
   gs.innerHTML=o;
+  const gl=$('#gleg');
+  if(sel && sel.type==='ev'){ const sw=(st)=>`<svg width="34" height="10" style="vertical-align:middle;margin:0 4px"><line x1="1" x2="33" y1="5" y2="5" ${st} stroke-width="4" stroke-linecap="round"/></svg>`;
+    gl.style.display='block';
+    gl.innerHTML=`${sw('stroke="#f59e0b"')}<b>naranja continua</b>: camino al que pasa la sonda <b>después</b> del evento &nbsp;·&nbsp; ${sw('stroke="#7c3aed" stroke-dasharray="7 4"')}<b>punteada violeta</b>: camino que tenía <b>antes</b> del evento &nbsp;·&nbsp; si la sonda pasa a <i>SIN_ALCANCE</i> no hay camino «después» (ver el corte en su línea de tiempo)`; }
+  else { gl.style.display='none'; gl.innerHTML=''; }
   const gr=$('#grep'); const rk=Object.keys(rep);
   gr.style.display=rk.length?'block':'none';
   gr.textContent=rk.length? '↺ AS repetido dentro de un mismo camino (posible loop o interfaz mapeada a dos AS; las aristas de vuelta se dibujan igual): '+rk.map(t=>t+' (sondas '+rep[t].join(', ')+')').join('; ') : '';
