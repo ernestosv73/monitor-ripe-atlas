@@ -938,11 +938,14 @@ function renderBlocks(){
   D.bloques_len.forEach((b,k)=>{ h+=`<tr class="clk${selRow(b[0],b[1])}" data-k="${k}"><td>${k+1}</td><td>${fmt(b[0])} → ${fmt(b[1])}<div class="c"><i class="chip" style="background:${pcol[b[4]]||'#999'}"></i>${esc(CAM[b[4]]||'')}</div></td><td>${((b[1]-b[0]+itv)/3600).toFixed(1)}</td><td>${b[2]}</td><td>${b[6]}</td><td>${b[5]}</td><td>${esc(b[3].replace('ALTERNA_','ALT_'))}</td></tr>`; });
   $('#blen').innerHTML=h+'</table>';
   $('#blen').querySelectorAll('tr[data-k]').forEach(r=>r.onclick=()=>pickBlock(D.bloques_len[+r.dataset.k]));
+  const dOri={}; D.bloques.forEach(b=>{ const t=(CAM[b[4]]||'').split(' -> ')[0]; if(t) dOri[t]=(dOri[t]||0)+(b[1]-b[0]+itv); });
+  const ORI=Object.keys(dOri).sort((a,b)=>dOri[b]-dOri[a])[0]||'';   // AS de origen de la sonda = primer token que más tiempo ocupa
+  const sinAS=b=>{ const tk=(CAM[b[4]]||'').split(' -> '); return ORI&&tk.length&&!tk.includes(ORI)&&!tk[0].startsWith('SIN_'); };
   const rv=(b)=>C.filter(c=>c[1]===b[4]&&c[0]>=b[0]&&c[0]<=b[1]&&c[5]!=null).map(c=>c[5]);
   const prinV=[]; D.bloques.forEach(b=>{ if(b[3]==='PRINCIPAL') prinV.push(...rv(b)); }); const rP=med(prinV);
   h='<table><tr><th>#</th><th>inicio → fin (UTC)</th><th>horas</th><th>ciclos</th><th>bloq / tramos</th><th>hops</th><th>rol</th><th>RTT ms</th><th>× principal</th></tr>';
   D.bloques.forEach((b,k)=>{ const m=med(rv(b)), x=(m!=null&&rP)?m/rP:null;
-    h+=`<tr class="clk${selRow(b[0],b[1])}" data-k="${k}"><td>${k+1}</td><td>${fmt(b[0])} → ${fmt(b[1])}<div class="c"><i class="chip" style="background:${pcol[b[4]]||'#999'}"></i>${esc(CAM[b[4]]||'')}</div></td><td>${((b[1]-b[0]+itv)/3600).toFixed(1)}</td><td>${b[2]}</td><td>${b[5]} / ${b[6]}</td><td>${esc(b[7])}</td><td>${esc(b[3].replace('ALTERNA_','ALT_'))}</td><td>${m==null?'-':m.toFixed(1)}</td><td${x!=null&&x>=2?' style="color:#b45309;font-weight:700"':''}>${x==null?'-':'×'+x.toFixed(2)}</td></tr>`; });
+    h+=`<tr class="clk${selRow(b[0],b[1])}" data-k="${k}"><td>${k+1}</td><td>${fmt(b[0])} → ${fmt(b[1])}<div class="c"><i class="chip" style="background:${pcol[b[4]]||'#999'}"></i>${esc(CAM[b[4]]||'')}${sinAS(b)?` <span class="tag est" title="El camino no contiene el AS de origen de la sonda (${esc(ORI)}): el primer hop con AS/IXP ya es otro. Suele indicar un cambio en el acceso o que el AS propio no responde.">sin AS propio</span>`:''}</div></td><td>${((b[1]-b[0]+itv)/3600).toFixed(1)}</td><td>${b[2]}</td><td>${b[5]} / ${b[6]}</td><td>${esc(b[7])}</td><td>${esc(b[3].replace('ALTERNA_','ALT_'))}</td><td>${m==null?'-':m.toFixed(1)}</td><td${x!=null&&x>=2?' style="color:#b45309;font-weight:700"':''}>${x==null?'-':'×'+x.toFixed(2)}</td></tr>`; });
   $('#bcons').innerHTML=h+'</table>'+`<div class="note">RTT = mediana del RTT al destino en los ciclos del bloque. × principal = cociente contra la mediana de RTT de los bloques PRINCIPAL de esta misma sonda (${rP==null?'sin principal':rP.toFixed(1)+' ms'}); en naranja si es ≥ 2.</div>`;
   $('#bcons').querySelectorAll('tr[data-k]').forEach(r=>r.onclick=()=>pickBlock(D.bloques[+r.dataset.k]));
 }
@@ -969,7 +972,7 @@ function renderGraph(){
   // estadísticas de IP por AS/IXP (solo ciclos del camino resaltado, si lo hay)
   const use=selPath!==null?win.filter(c=>c[1]===selPath):win, nu=Math.max(use.length,1), st={};
   use.forEach(c=>c[6].forEach((ip,j)=>{ if(ip<0) return; const t=tok(ip); if(!t) return; const o=st[t]||(st[t]={}); const e=o[ip]||(o[ip]={n:0,h:{}}); e.n++; e.h[j+1]=(e.h[j+1]||0)+1; }));
-  const info={}; Object.entries(st).forEach(([t,o])=>{ const l=Object.entries(o).map(([ip,e])=>{ const hm=Object.entries(e.h).sort((a,b)=>b[1]-a[1])[0][0]; return {ip:IP[ip][0],n:e.n,h:+hm}; }).sort((a,b)=>b.n-a.n);
+  const info={}; Object.entries(st).forEach(([t,o])=>{ const l=Object.entries(o).map(([ip,e])=>{ const hm=Object.entries(e.h).sort((a,b)=>b[1]-a[1])[0][0]; return {ip:IP[ip][0],n:e.n,h:+hm,hn:IP[ip][3]||''}; }).sort((a,b)=>b.n-a.n);
     const top=l.slice(0,3).sort((a,b)=>a.h-b.h||b.n-a.n); info[t]={top,more:l.length-top.length,hmin:Math.min(...l.map(x=>x.h)),hmax:Math.max(...l.map(x=>x.h))}; });
   const nodes=Object.keys(layer), L=Math.max(...Object.values(layer))+1, byL=[...Array(L)].map(()=>[]); nodes.forEach(n=>byL[layer[n]].push(n)); byL.forEach(a=>a.sort((x,y)=>tot[y]-tot[x]));
   const NH=96, COLW=300, LMg=120, RMg=140, top0=30, maxN=Math.max(...byL.map(a=>a.length)), H=top0+maxN*NH+70, Wd=LMg+RMg+(L-1)*COLW;
@@ -986,7 +989,8 @@ function renderGraph(){
     o+=`<g fill-opacity="${op}"><title>${esc(n)}</title><circle cx="${x}" cy="${y}" r="${r}" fill="${fill}" ${hlN.has(n)?'stroke="#f59e0b" stroke-width="3"':''}/>`;
     let ty=y+r+13; o+=`<text class="gtxt" x="${x}" y="${ty}" text-anchor="middle" font-size="11" font-weight="700" fill="#1c2330">${esc(n)}</text>`;
     if(f){ ty+=11; o+=`<text class="gtxt" x="${x}" y="${ty}" text-anchor="middle" font-size="9.5" fill="#475569">${f.hmin===f.hmax?'salto '+f.hmin:'saltos '+f.hmin+'–'+f.hmax}</text>`;
-      f.top.forEach(e=>{ ty+=10.5; o+=`<text class="gtxt mono" x="${x}" y="${ty}" text-anchor="middle" font-size="9" fill="#1d4ed8">#${e.h} ${esc(e.ip)} · ${pct(e.n/nu)}</text>`; });
+      f.top.forEach(e=>{ ty+=10.5; o+=`<text class="gtxt mono" x="${x}" y="${ty}" text-anchor="middle" font-size="9" fill="#1d4ed8"><title>${esc(e.ip)}${e.hn?' · '+esc(e.hn):''}</title>#${e.h} ${esc(e.ip)} · ${pct(e.n/nu)}</text>`;
+        if(isI&&e.hn){ ty+=10; o+=`<text class="gtxt" x="${x}" y="${ty}" text-anchor="middle" font-size="8.5" fill="#6d28d9"><title>${esc(e.hn)}</title>${esc(e.hn.length>34?e.hn.slice(0,33)+'…':e.hn)}</text>`; } });
       if(f.more>0){ ty+=10.5; o+=`<text class="gtxt" x="${x}" y="${ty}" text-anchor="middle" font-size="9" fill="#889">+${f.more} IP más</text>`; } }
     o+='</g>'; });
   box.innerHTML=`<svg width="${Wd}" height="${H}" viewBox="0 0 ${Wd} ${H}">${o}</svg><div class="note">Cada nodo es un AS/IXP y el grafo muestra todos los caminos de la medición; el grosor de la arista es el tiempo acumulado en toda la medición. Bajo cada nodo: saltos (posición del hop) y sus IP más frecuentes (#salto IP · % de los ciclos ${selPath!==null?'del camino resaltado en la ventana':'de la ventana visible'}). Naranja = camino resaltado (clic en un bloque o en la línea de tiempo). Los saltos que no responden no aparecen.</div>`;
