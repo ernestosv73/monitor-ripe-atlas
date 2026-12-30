@@ -836,7 +836,7 @@ button,select{font:12px system-ui;padding:2px 8px;border:1px solid #9aa5b5;borde
 table{border-collapse:collapse;width:100%;font-size:12px}
 th{background:#fafbfc;text-align:left;padding:3px 6px;border-bottom:1px solid #d5d9e0;color:#566;position:sticky;top:0}
 td{padding:2px 6px;border-bottom:1px solid #eef0f3;vertical-align:top}
-tr.clk{cursor:pointer}tr.clk:hover td{background:#f3f7ff}tr.sel td{background:#fff3c4}
+tr.clk{cursor:pointer}tr.clk:hover td{background:#f3f7ff}tr.sel td{background:#fff3c4}tr.sel2 td{background:#fffae6}
 tr.cambio td{border-top:2px solid #94a3b8}
 .chip{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:5px;vertical-align:-1px}
 .c{color:#667}.mono{font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
@@ -931,11 +931,16 @@ function zoom(f){ const c=(view[0]+view[1])/2, h=(view[1]-view[0])/2*f; view=[Ma
 $('#b-full').onclick=()=>{ view=[T0,T1]; selWin=null; renderAll(); }; $('#b-in').onclick=()=>zoom(.5); $('#b-out').onclick=()=>zoom(2);
 function goTo(t0,t1,i){ const m=Math.max(t1-t0,itv*6); view=[Math.max(T0,t0-m*.4),Math.min(T1,t1+m*.4)]; if(i!=null){ selCycle=i; if(C[i][1]>=0) selPath=C[i][1]; } renderAll(); }
 // ---- paneles de bloques
-const selRow=(a,b)=>selWin&&selWin[0]===a&&selWin[1]===b+itv?' sel':'';
+// resaltado entre paneles: exacto -> sel; el bloque consolidado que CONTIENE la ventana -> sel; los bloques por longitud CONTENIDOS en la ventana -> sel2 (suave)
+const selRow=(a,b,mode)=>{ if(!selWin) return ''; const e=b+itv;
+  if(selWin[0]===a&&selWin[1]===e) return ' sel';
+  if(mode==='cont'&&a<=selWin[0]&&e>=selWin[1]) return ' sel';
+  if(mode==='inside'&&a>=selWin[0]&&e<=selWin[1]) return ' sel2';
+  return ''; };
 function pickBlock(b){ selPath=b[4]>=0?b[4]:null; selWin=[b[0],b[1]+itv]; goTo(b[0],b[1]+itv,null); }
 function renderBlocks(){
   let h='<table><tr><th>#</th><th>inicio → fin (UTC)</th><th>horas</th><th>ciclos</th><th>tramos</th><th>hops</th><th>rol</th></tr>';
-  D.bloques_len.forEach((b,k)=>{ h+=`<tr class="clk${selRow(b[0],b[1])}" data-k="${k}"><td>${k+1}</td><td>${fmt(b[0])} → ${fmt(b[1])}<div class="c"><i class="chip" style="background:${pcol[b[4]]||'#999'}"></i>${esc(CAM[b[4]]||'')}</div></td><td>${((b[1]-b[0]+itv)/3600).toFixed(1)}</td><td>${b[2]}</td><td>${b[6]}</td><td>${b[5]}</td><td>${esc(b[3].replace('ALTERNA_','ALT_'))}</td></tr>`; });
+  D.bloques_len.forEach((b,k)=>{ h+=`<tr class="clk${selRow(b[0],b[1],'inside')}" data-k="${k}"><td>${k+1}</td><td>${fmt(b[0])} → ${fmt(b[1])}<div class="c"><i class="chip" style="background:${pcol[b[4]]||'#999'}"></i>${esc(CAM[b[4]]||'')}</div></td><td>${((b[1]-b[0]+itv)/3600).toFixed(1)}</td><td>${b[2]}</td><td>${b[6]}</td><td>${b[5]}</td><td>${esc(b[3].replace('ALTERNA_','ALT_'))}</td></tr>`; });
   $('#blen').innerHTML=h+'</table>';
   $('#blen').querySelectorAll('tr[data-k]').forEach(r=>r.onclick=()=>pickBlock(D.bloques_len[+r.dataset.k]));
   const dOri={}; D.bloques.forEach(b=>{ const t=(CAM[b[4]]||'').split(' -> ')[0]; if(t) dOri[t]=(dOri[t]||0)+(b[1]-b[0]+itv); });
@@ -945,7 +950,7 @@ function renderBlocks(){
   const prinV=[]; D.bloques.forEach(b=>{ if(b[3]==='PRINCIPAL') prinV.push(...rv(b)); }); const rP=med(prinV);
   h='<table><tr><th>#</th><th>inicio → fin (UTC)</th><th>horas</th><th>ciclos</th><th>bloq / tramos</th><th>hops</th><th>rol</th><th>RTT ms</th><th>× principal</th></tr>';
   D.bloques.forEach((b,k)=>{ const m=med(rv(b)), x=(m!=null&&rP)?m/rP:null;
-    h+=`<tr class="clk${selRow(b[0],b[1])}" data-k="${k}"><td>${k+1}</td><td>${fmt(b[0])} → ${fmt(b[1])}<div class="c"><i class="chip" style="background:${pcol[b[4]]||'#999'}"></i>${esc(CAM[b[4]]||'')}${sinAS(b)?` <span class="tag est" title="El camino no contiene el AS de origen de la sonda (${esc(ORI)}): el primer hop con AS/IXP ya es otro. Suele indicar un cambio en el acceso o que el AS propio no responde.">sin AS propio</span>`:''}</div></td><td>${((b[1]-b[0]+itv)/3600).toFixed(1)}</td><td>${b[2]}</td><td>${b[5]} / ${b[6]}</td><td>${esc(b[7])}</td><td>${esc(b[3].replace('ALTERNA_','ALT_'))}</td><td>${m==null?'-':m.toFixed(1)}</td><td${x!=null&&x>=2?' style="color:#b45309;font-weight:700"':''}>${x==null?'-':'×'+x.toFixed(2)}</td></tr>`; });
+    h+=`<tr class="clk${selRow(b[0],b[1],'cont')}" data-k="${k}"><td>${k+1}</td><td>${fmt(b[0])} → ${fmt(b[1])}<div class="c"><i class="chip" style="background:${pcol[b[4]]||'#999'}"></i>${esc(CAM[b[4]]||'')}${sinAS(b)?` <span class="tag est" title="El camino no contiene el AS de origen de la sonda (${esc(ORI)}): el primer hop con AS/IXP ya es otro. Suele indicar un cambio en el acceso o que el AS propio no responde.">sin AS propio</span>`:''}</div></td><td>${((b[1]-b[0]+itv)/3600).toFixed(1)}</td><td>${b[2]}</td><td>${b[5]} / ${b[6]}</td><td>${esc(b[7])}</td><td>${esc(b[3].replace('ALTERNA_','ALT_'))}</td><td>${m==null?'-':m.toFixed(1)}</td><td${x!=null&&x>=2?' style="color:#b45309;font-weight:700"':''}>${x==null?'-':'×'+x.toFixed(2)}</td></tr>`; });
   $('#bcons').innerHTML=h+'</table>'+`<div class="note">RTT = mediana del RTT al destino en los ciclos del bloque. × principal = cociente contra la mediana de RTT de los bloques PRINCIPAL de esta misma sonda (${rP==null?'sin principal':rP.toFixed(1)+' ms'}); en naranja si es ≥ 2.</div>`;
   $('#bcons').querySelectorAll('tr[data-k]').forEach(r=>r.onclick=()=>pickBlock(D.bloques[+r.dataset.k]));
 }
