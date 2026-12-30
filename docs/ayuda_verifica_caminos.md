@@ -40,9 +40,15 @@ Un mismo número de sonda puede aparecer en varias mediciones (30192 está en 21
 
 ---
  <p align="center">
-  <img src="images/principal_m216630138_65242.png" alt="Camino principal">
+  <img src="images/temporal_m216630138_65242.png" alt="ALTERNA TEMPORAL">
   <br />
-  <em>Figura 1: Camino principal 10-14 → 12-10</em>
+  <em>Figura 1: ALTERNA TEMPORAL 09-28 → 10-13</em>
+ </p>
+---
+ <p align="center">
+  <img src="images/principal_m216630138_65242.png" alt="PATH PRINCIPAL">
+  <br />
+  <em>Figura 2: PATH PRINCIPAL 10-14 → 12-10</em>
  </p>
 
 ## 3. Conceptos de base
