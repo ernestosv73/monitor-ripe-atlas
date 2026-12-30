@@ -39,7 +39,11 @@ Un mismo número de sonda puede aparecer en varias mediciones (30192 está en 21
 | 12-10 05:33 → 12-24 (354 h, hasta el final) | `AS52341 -> IXP:PIT Sant -> AS18747 -> AS27678` | 9 | **ALTERNA_ESTRUCTURAL** |
 
 ---
- <img src="images/principal_m216630138_65242.png" alt="Camino principal">
+ <p align="center">
+  <img src="images/principal_m216630138_65242.png" alt="Camino principal">
+  <br />
+  <em>Figura 1: Camino principal 10-14 → 12-10</em>
+ </p>
 
 ## 3. Conceptos de base
 
