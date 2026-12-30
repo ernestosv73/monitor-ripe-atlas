@@ -10,7 +10,7 @@
 
 Para cada sonda, `verifica_caminos.py` lee el JSON de Path Analysis (una traza por ciclo de medición) y responde, con una sola sonda, tres preguntas:
 
-1. ¿Por qué redes (AS e IXP) llega la sonda al destino y cuánto tiempo usa cada camino?
+1. ¿Por qué redes (AS e IXP) llega la sonda al destino y y con qué persistencia (tiempo de permanencia) usa cada camino?
 2. ¿Cuándo cambia de camino y esos cambios son sostenidos o temporales?
 3. ¿Cuándo no llega al destino y qué pasa en esos momentos?
 
