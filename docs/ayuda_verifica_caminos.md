@@ -1,7 +1,8 @@
 # Guía de interpretación de la salida de `verifica_caminos.py`
 
-**Nivel de detalle:** conceptual. Explica *qué significa* cada término que aparece en la salida por CLI y en los CSV, sin describir cómo lo calcula el script.
-**Convenciones:** todas las fechas son UTC. Los conceptos generales se ilustran con la **medición 216630138**. Dos casos especiales que esa medición no contiene se explican aparte, en la sección 12, con las otras dos mediciones.
+**Nivel de detalle:** Conceptual. Explica *qué significa* cada término que aparece en la salida por CLI y en los CSV.
+
+**Convenciones:** Todas las fechas son UTC. Los conceptos generales se ilustran con la **medición 216630138**. Dos casos especiales que esa medición no contiene se explican aparte, en la sección 12, con las otras dos mediciones.
 
 ---
 
@@ -166,7 +167,7 @@ Cada tramo recibe una clase de persistencia según su duración y si es modal:
 No cuentan como ciegos:
 
 - Un silencio rodeado por el mismo token (`AS14259 -> * -> AS14259`), porque no oculta ningún AS.
-- Los **hops ciegos estructurales**: posiciones que no responden en casi todos los ciclos de la sonda (por ejemplo, un CPE o gateway doméstico). Son una propiedad de la sonda y no una falla. La salida los lista como `Hops ciegos estructurales`.
+- Los **hops ciegos estructurales**: posiciones que no responden en casi todos los ciclos de la sonda (por ejemplo, un CPE). Son una propiedad de la sonda y no una falla. La salida los lista como `Hops ciegos estructurales`.
 
 **Ejemplos (msm 216630138):**
 
