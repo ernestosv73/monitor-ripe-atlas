@@ -1,6 +1,7 @@
 # Guía de interpretación de la salida de `verifica_caminos.py`
 
 **Nivel de detalle:** conceptual. Explica *qué significa* cada término que aparece en la salida por CLI y en los CSV.
+
 **Convenciones:** todas las fechas son UTC. Los conceptos generales se ilustran con la **medición 216630138**. Dos casos especiales que esa medición no contiene se explican aparte, en la sección 12, con las otras dos mediciones.
 
 ---
