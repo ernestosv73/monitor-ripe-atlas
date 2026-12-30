@@ -1,6 +1,6 @@
 # Guía de interpretación de la salida de `verifica_caminos.py`
 
-**Nivel de detalle:** conceptual. Explica *qué significa* cada término que aparece en la salida por CLI y en los CSV, sin describir cómo lo calcula el script.
+**Nivel de detalle:** conceptual. Explica *qué significa* cada término que aparece en la salida por CLI y en los CSV.
 **Convenciones:** todas las fechas son UTC. Los ejemplos provienen de las mediciones analizadas: **msm 223088523** y **msm 223088559** (destino `a.nic.cl`, un ciclo cada 900 s) y **msm 216630138** (intervalo de 1800 s). Cuando un concepto no tiene ejemplo real en esos casos, se indica.
 
 ---
