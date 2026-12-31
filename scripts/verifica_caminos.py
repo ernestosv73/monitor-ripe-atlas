@@ -831,7 +831,7 @@ header h1{margin:0;font-size:16px}header span{font-size:12px;opacity:.85}
 .panel>h2{margin:0;padding:5px 10px;font-size:12px;letter-spacing:.04em;text-transform:uppercase;background:#eef1f5;border-bottom:1px solid #d5d9e0;color:#3a4658;display:flex;justify-content:space-between;align-items:center;gap:8px}
 .panel .body{padding:6px 8px;overflow:auto}
 .grid{display:grid;grid-template-columns:minmax(330px,1fr) 2fr;gap:0 0;align-items:start}
-#gbox{max-height:640px}.grid>div{min-width:0}.gtxt{paint-order:stroke;stroke:#fff;stroke-width:3px;stroke-linejoin:round}
+#gbox{max-height:640px}.gtitle{font-size:12px;font-weight:700;margin:10px 4px 4px}table.tr{margin:0 4px}.grid>div{min-width:0}.gtxt{paint-order:stroke;stroke:#fff;stroke-width:3px;stroke-linejoin:round}
 button,select{font:12px system-ui;padding:2px 8px;border:1px solid #9aa5b5;border-radius:4px;background:#fff;cursor:pointer}
 table{border-collapse:collapse;width:100%;font-size:12px}
 th{background:#fafbfc;text-align:left;padding:3px 6px;border-bottom:1px solid #d5d9e0;color:#566;position:sticky;top:0}
@@ -962,6 +962,24 @@ function renderCuts(){
   $('#cuts').querySelectorAll('tr[data-k]').forEach(r=>r.onclick=()=>{ const c=cuts[+r.dataset.k]; selWin=null; goTo(c.t0,c.t1,c.i0); });
 }
 // ---- grafo de caminos completos (AS/IXP) con saltos e IPs
+// ---- traza típica (hop por hop) del camino resaltado: por cada posición, la IP más frecuente entre los ciclos de la longitud más frecuente
+const esPriv=ip=>/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.|127\.)/i.test(ip)||/^(f[cd][0-9a-f]{2}:|fe80:)/i.test(ip);
+function traceStrip(use){
+  if(selPath===null) return '<div class="note">Elija un bloque o un punto de la línea de tiempo para ver la traza hop por hop del camino.</div>';
+  if(!use.length) return '';
+  const byLen={}; use.forEach(c=>{ (byLen[c[6].length]=byLen[c[6].length]||[]).push(c); });
+  const lens=Object.entries(byLen).sort((a,b)=>b[1].length-a[1].length), L=+lens[0][0], cy=lens[0][1], N=cy.length;
+  const top=[]; for(let j=0;j<L;j++){ const m={}; cy.forEach(c=>{ const k=c[6][j]; m[k]=(m[k]||0)+1; }); const [k,n]=Object.entries(m).sort((a,b)=>b[1]-a[1])[0]; top.push({ip:+k,n,rtt:med(cy.filter(c=>c[6][j]===+k).map(c=>c[7][j]).filter(r=>r!=null&&r>0))}); }
+  let k0=L; if(L>=24){ k0=2; for(let j=2;j<L;j++) if(top[j].ip!==top[j-2].ip) k0=j+1; }   // bucle: desde k0 la traza solo alterna dos direcciones
+  const loop=L-k0>=6&&top[k0].ip>=0, shown=loop?k0+2:L;
+  let h=`<div class="gtitle">Traza típica del camino resaltado · ${L} hops · ${N} de ${use.length} ciclos de la selección tienen esa longitud${lens.length>1?' (otras longitudes: '+lens.slice(1).map(x=>x[0]+' hops ×'+x[1].length).join(', ')+')':''}</div>`;
+  h+='<table class="tr"><tr><th>hop</th><th>IP</th><th>AS / IXP</th><th>hostname</th><th>% ciclos</th><th>RTT ms</th></tr>';
+  for(let j=0;j<shown;j++){ const t=top[j], ip=t.ip, t0=ip>=0?tok(ip):'';
+    const cls=ip<0?'<span class="silent">sin respuesta</span>':(t0?esc(t0):(esPriv(IP[ip][0])?'<span class="silent">privado</span>':'<span class="silent">sin AS/IXP</span>'));
+    h+=`<tr><td>${j+1}</td><td class="mono">${ip>=0?esc(IP[ip][0]):'*'}</td><td>${cls}</td><td class="c">${ip>=0?esc(IP[ip][3]||''):''}</td><td>${pct(t.n/N)}</td><td>${t.rtt!=null?t.rtt.toFixed(1):''}</td></tr>`; }
+  if(loop) h+=`<tr><td>${shown+1}–${L}</td><td class="mono" colspan="2">rebota entre ${esc(IP[top[k0].ip][0])} ↔ ${esc(IP[top[k0+1].ip][0])}</td><td class="c" colspan="3">bucle hasta el TTL máximo</td></tr>`;
+  return h+'</table><div class="note">Por cada posición se muestra la IP que más veces respondió (o “*” si lo más frecuente es no responder). Los hops privados, sin respuesta o sin AS/IXP no generan nodo en el grafo, pero forman parte del camino real.</div>';
+}
 function renderGraph(){
   const box=$('#gbox'), t0=selWin?selWin[0]:view[0], t1=selWin?selWin[1]:view[1];
   const cyc=C.filter(c=>c[1]>=0), win=cyc.filter(c=>c[0]>=t0&&c[0]<t1);   // estructura y grosor: toda la medición; selección: ventana
@@ -969,36 +987,40 @@ function renderGraph(){
   const gc=$('#gclr'); if(gc) gc.onclick=()=>{ selPath=null; selWin=null; renderAll(); };
   if(!cyc.length){ box.innerHTML='<div class="c">(sin ciclos con alcance en la ventana visible: use “ventana completa”)</div>'; return; }
   const nc={}, toks={}; cyc.forEach(c=>nc[c[1]]=(nc[c[1]]||0)+1);
-  const edges={}, layer={}, tot={};
-  Object.keys(nc).forEach(p=>{ const tk=CAM[p].split(' -> '), seen=new Set(); tk.forEach((x,i)=>{ if(!seen.has(x)){ seen.add(x); layer[x]=Math.max(layer[x]??0,i); } tot[x]=(tot[x]||0)+nc[p]; });
+  const edges={}, acc={}, layer={'@S':0}, tot={'@S':0};   // '@S' = nodo de la sonda (origen de la traza); acc = aristas de acceso sonda -> primer token
+  Object.keys(nc).forEach(p=>{ const tk=CAM[p].split(' -> '), seen=new Set(); tk.forEach((x,i)=>{ if(!seen.has(x)){ seen.add(x); layer[x]=Math.max(layer[x]??1,i+1); } tot[x]=(tot[x]||0)+nc[p]; });
+    tot['@S']+=nc[p]; const a0='@S|'+tk[0]; acc[a0]=(acc[a0]||0)+nc[p];
     for(let i=0;i<tk.length-1;i++){ const k=tk[i]+'|'+tk[i+1]; edges[k]=(edges[k]||0)+nc[p]; } });
-  const hl={}; if(selPath!==null&&nc[selPath]){ const tk=CAM[selPath].split(' -> '); for(let i=0;i<tk.length-1;i++) hl[tk[i]+'|'+tk[i+1]]=1; }
+  const hl={}; if(selPath!==null&&nc[selPath]){ const tk=CAM[selPath].split(' -> '); hl['@S|'+tk[0]]=1; for(let i=0;i<tk.length-1;i++) hl[tk[i]+'|'+tk[i+1]]=1; }
   const hlN=new Set(Object.keys(hl).flatMap(k=>k.split('|')));
   // estadísticas de IP por AS/IXP (solo ciclos del camino resaltado, si lo hay)
   const use=selPath!==null?win.filter(c=>c[1]===selPath):win, nu=Math.max(use.length,1), st={};
-  use.forEach(c=>c[6].forEach((ip,j)=>{ if(ip<0) return; const t=tok(ip); if(!t) return; const o=st[t]||(st[t]={}); const e=o[ip]||(o[ip]={n:0,h:{}}); e.n++; e.h[j+1]=(e.h[j+1]||0)+1; }));
-  const info={}; Object.entries(st).forEach(([t,o])=>{ const l=Object.entries(o).map(([ip,e])=>{ const hm=Object.entries(e.h).sort((a,b)=>b[1]-a[1])[0][0]; return {ip:IP[ip][0],n:e.n,h:+hm,hn:IP[ip][3]||''}; }).sort((a,b)=>b.n-a.n);
-    const top=l.slice(0,3).sort((a,b)=>a.h-b.h||b.n-a.n); info[t]={top,more:l.length-top.length,hmin:Math.min(...l.map(x=>x.h)),hmax:Math.max(...l.map(x=>x.h))}; });
+  use.forEach(c=>c[6].forEach((ip,j)=>{ if(ip<0) return; const t=tok(ip); if(!t) return; const o=st[t]||(st[t]={}); const e=o[ip]||(o[ip]={n:0,h:{}}); e.n++; e.h[j+1]=(e.h[j+1]||0)+1; }));   // h = hops observados de esa IP
+  const info={}; Object.entries(st).forEach(([t,o])=>{ const l=Object.entries(o).map(([ip,e])=>{ const hm=Object.entries(e.h).sort((a,b)=>b[1]-a[1])[0][0]; const hk=Object.keys(e.h).map(Number); return {ip:IP[ip][0],n:e.n,h:+hm,h0:Math.min(...hk),h1:Math.max(...hk),hn:IP[ip][3]||''}; }).sort((a,b)=>b.n-a.n);
+    const top=l.slice(0,3).sort((a,b)=>a.h-b.h||b.n-a.n); info[t]={top,more:l.length-top.length,hmin:Math.min(...l.map(x=>x.h0)),hmax:Math.max(...l.map(x=>x.h1))}; });
   const nodes=Object.keys(layer), L=Math.max(...Object.values(layer))+1, byL=[...Array(L)].map(()=>[]); nodes.forEach(n=>byL[layer[n]].push(n)); byL.forEach(a=>a.sort((x,y)=>tot[y]-tot[x]));
   const NH=96, COLW=300, LMg=120, RMg=140, top0=30, maxN=Math.max(...byL.map(a=>a.length)), H=top0+maxN*NH+70, Wd=LMg+RMg+(L-1)*COLW;
   const pos={}; byL.forEach((a,li)=>{ const slots=[]; for(let i=0;i<a.length;i++) slots.push(i%2?-((i+1)>>1):(i>>1)); // centro, arriba, abajo...
     a.forEach((n,i)=>{ const off=slots[i]; pos[n]=[LMg+li*COLW, top0+(maxN*NH)/2+off*NH-NH/2+NH/2-6]; }); });
-  const wmax=Math.max(...Object.values(edges)), sw=v=>1.5+11*Math.sqrt(v/wmax), hrs=v=>(v*itv/3600).toFixed(1)+' h';
+  const wmax=Math.max(1,...Object.values(edges)), sw=v=>1.5+11*Math.sqrt(v/wmax), hrs=v=>(v*itv/3600).toFixed(1)+' h';
   const dim=Object.keys(hl).length>0; let o='';
   const pth=(a,b)=>{ const [x1,y1]=pos[a],[x2,y2]=pos[b],mx=(x1+x2)/2; return `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`; };
+  const nm=n=>n==='@S'?'Sonda '+D.probe:n;
+  Object.entries(acc).forEach(([k,v])=>{ const [a,b]=k.split('|'); o+=`<path d="${pth(a,b)}" fill="none" stroke="#94a3b8" stroke-opacity="${dim?.3:.8}" stroke-width="2" stroke-dasharray="7 5" stroke-linecap="butt"><title>acceso: ${esc(nm(a))} → ${esc(b)} (hops sin AS/IXP) · ${hrs(v)}</title></path>`; });
   Object.entries(edges).forEach(([k,v])=>{ const [a,b]=k.split('|'); o+=`<path d="${pth(a,b)}" fill="none" stroke="#64748b" stroke-opacity="${dim?.14:.4}" stroke-width="${sw(v)}" stroke-linecap="round"><title>${esc(a)} → ${esc(b)} · ${hrs(v)}</title></path>`; });
-  Object.keys(hl).forEach(k=>{ const [a,b]=k.split('|'); o+=`<path d="${pth(a,b)}" fill="none" stroke="#f59e0b" stroke-opacity=".92" stroke-width="${sw(edges[k]||1)}" stroke-linecap="round"><title>${esc(a)} → ${esc(b)} · ${hrs(edges[k]||0)}</title></path>`; });
+  Object.keys(hl).forEach(k=>{ const [a,b]=k.split('|'), ia=a==='@S'; o+=`<path d="${pth(a,b)}" fill="none" stroke="#f59e0b" stroke-opacity=".92" stroke-width="${ia?2.5:sw(edges[k]||1)}" ${ia?'stroke-dasharray="7 5" stroke-linecap="butt"':'stroke-linecap="round"'}><title>${esc(nm(a))} → ${esc(b)} · ${hrs((ia?acc[k]:edges[k])||0)}</title></path>`; });
   const lastL=L-1;
-  nodes.forEach(n=>{ const [x,y]=pos[n], isO=layer[n]===0, isI=n.startsWith('IXP'), isD=layer[n]===lastL, r=Math.min(5+8*Math.sqrt(tot[n]/Math.max(...Object.values(tot))),13), on=!dim||hlN.has(n), op=on?1:.4;
+  nodes.forEach(n=>{ const [x,y]=pos[n], isO=n==='@S', isI=n.startsWith('IXP'), isD=layer[n]===lastL, r=Math.min(5+8*Math.sqrt(tot[n]/Math.max(...Object.values(tot))),13), on=!dim||hlN.has(n), op=on?1:.4;
     const fill=isD?'#16a34a':isO?'#2563eb':isI?'#7c3aed':'#64748b'; const f=info[n];
-    o+=`<g fill-opacity="${op}"><title>${esc(n)}</title><circle cx="${x}" cy="${y}" r="${r}" fill="${fill}" ${hlN.has(n)?'stroke="#f59e0b" stroke-width="3"':''}/>`;
-    let ty=y+r+13; o+=`<text class="gtxt" x="${x}" y="${ty}" text-anchor="middle" font-size="11" font-weight="700" fill="#1c2330">${esc(n)}</text>`;
+    o+=`<g fill-opacity="${op}"><title>${esc(nm(n))}</title><circle cx="${x}" cy="${y}" r="${r}" fill="${fill}" ${hlN.has(n)?'stroke="#f59e0b" stroke-width="3"':''}/>`;
+    let ty=y+r+13; o+=`<text class="gtxt" x="${x}" y="${ty}" text-anchor="middle" font-size="11" font-weight="700" fill="#1c2330">${esc(nm(n))}</text>`;
+    if(isO){ ty+=11; o+=`<text class="gtxt" x="${x}" y="${ty}" text-anchor="middle" font-size="9.5" fill="#475569">origen de la traza</text>`; }
     if(f){ ty+=11; o+=`<text class="gtxt" x="${x}" y="${ty}" text-anchor="middle" font-size="9.5" fill="#475569">${f.hmin===f.hmax?'salto '+f.hmin:'saltos '+f.hmin+'–'+f.hmax}</text>`;
-      f.top.forEach(e=>{ ty+=10.5; o+=`<text class="gtxt mono" x="${x}" y="${ty}" text-anchor="middle" font-size="9" fill="#1d4ed8"><title>${esc(e.ip)}${e.hn?' · '+esc(e.hn):''}</title>#${e.h} ${esc(e.ip)} · ${pct(e.n/nu)}</text>`;
+      f.top.forEach(e=>{ ty+=10.5; o+=`<text class="gtxt mono" x="${x}" y="${ty}" text-anchor="middle" font-size="9" fill="#1d4ed8"><title>${esc(e.ip)}${e.hn?' · '+esc(e.hn):''}</title>#${e.h0===e.h1?e.h:e.h0+'–'+e.h1} ${esc(e.ip)} · ${pct(e.n/nu)}</text>`;
         if(isI&&e.hn){ ty+=10; o+=`<text class="gtxt" x="${x}" y="${ty}" text-anchor="middle" font-size="8.5" fill="#6d28d9"><title>${esc(e.hn)}</title>${esc(e.hn.length>34?e.hn.slice(0,33)+'…':e.hn)}</text>`; } });
       if(f.more>0){ ty+=10.5; o+=`<text class="gtxt" x="${x}" y="${ty}" text-anchor="middle" font-size="9" fill="#889">+${f.more} IP más</text>`; } }
     o+='</g>'; });
-  box.innerHTML=`<svg width="${Wd}" height="${H}" viewBox="0 0 ${Wd} ${H}">${o}</svg><div class="note">Cada nodo es un AS/IXP y el grafo muestra todos los caminos de la medición; el grosor de la arista es el tiempo acumulado en toda la medición. Bajo cada nodo: saltos (posición del hop) y sus IP más frecuentes (#salto IP · % de los ciclos ${selPath!==null?'del camino resaltado en la ventana':'de la ventana visible'}). Naranja = camino resaltado (clic en un bloque o en la línea de tiempo). Los saltos que no responden no aparecen.</div>`;
+  box.innerHTML=`<svg width="${Wd}" height="${H}" viewBox="0 0 ${Wd} ${H}">${o}</svg><div class="note">Cada nodo es un AS/IXP y el grafo muestra todos los caminos de la medición; el grosor de la arista es el tiempo acumulado en toda la medición. El nodo <b>Sonda</b> es el origen de la traza; la arista punteada gris es el acceso hasta el primer AS/IXP (hops privados, silenciosos o sin AS). Bajo cada nodo: saltos (posición del hop, o rango si varía) y sus IP más frecuentes (#salto IP · % de los ciclos ${selPath!==null?'del camino resaltado en la ventana':'de la ventana visible'}). Naranja = camino resaltado (clic en un bloque o en la línea de tiempo). Los saltos que no responden o no tienen AS/IXP no son nodos: se ven en la traza hop por hop.</div>${traceStrip(use)}`;
 }
 // ---- ciclo inspeccionado
 function renderInsp(){
