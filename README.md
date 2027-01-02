@@ -137,11 +137,13 @@ En pocas líneas, hace lo siguiente:
 
 - Compara los caminos en tres niveles de detalle: **N1** exacto, **N2** troncal y **N3** upstream.
 - Agrupa los cambios que ocurren en el mismo momento en varias sondas como **eventos** (`E1`, `E2`…). Los de una sola sonda quedan como eventos locales (`L1`…).
+- Reúne los eventos en **episodios** multisonda: un episodio es un *intervalo* en que dos o más sondas están a la vez fuera de su camino principal y contiene eventos. Es **sincrónico** (`M1`…) si las sondas salen a la vez, o **solapado** (`S1`…) si coinciden pero una ya estaba fuera.
+- Detecta **parpadeos conjuntos** (`F1`…, o `FR1`… si se repiten): tramos de 1 a 3 ciclos con alcance, por un camino distinto del principal, que ocurren a la vez en varias sondas. No son episodios. El visor los muestra si participan al menos 3 sondas, si comparten el upstream N3 o si el mismo conjunto se repite 3 o más veces.
 - Clasifica los cortes de alcance como **LOCAL**, **RED** o **BUCLE**.
 - Marca los caminos con **RTT elevado** frente al de las otras sondas.
-- Genera seis CSV comparativos y un **visor HTML** autocontenido.
+- Genera siete CSV comparativos y un **visor HTML** autocontenido.
 
-> Una nota práctica: el script consulta RIPE Atlas y RIPEstat para obtener los metadatos de las sondas y los nombres de los AS, por lo que el nodo debe tener salida a internet. Guarda los nombres ya consultados en `owners_asn_cache.json` (en la carpeta de ejecución). Con `--sin-api` no hace ninguna consulta.
+> Una nota práctica: el script consulta RIPE Atlas y RIPEstat para obtener los metadatos de las sondas y los nombres de los AS, por lo que el nodo debe tener salida a internet. Guarda los nombres ya consultados en `owners_asn_cache.json` (en la carpeta de ejecución). Con `--sin-api` no hace ninguna consulta; en ese caso el ASN declarado de las sondas no se conoce y puede indicarse a mano con `--asn-origen` (ver 3.3).
 
 El detalle completo de cada concepto se redactará en una guía propia, como se hizo con `verifica_caminos.py`.
 
@@ -163,7 +165,7 @@ Por defecto lee la carpeta `path_216630138/` creada en el paso 2 y deja sus resu
 | `-p`, `--probes` | — | Sondas a comparar. |
 | `-d`, `--dir` | `path_<m>` si existe | Carpeta con los CSV de `verifica_caminos.py`. |
 | `--salida` | la carpeta de datos | Carpeta de los CSV y del visor de la comparativa. |
-| `--min-horas` | 0,5 h | Duración mínima de una ventana compartida. |
+| `--min-horas` | 0,5 h | Duración mínima de una ventana compartida, en horas reales (no depende del intervalo de la sonda). Solo afecta a los CSV `exacta`, `troncal` y `upstream`; con `--min-horas 1` quedan coherentes con el visor. |
 | `--tolerancia-seg` | 120 s | Tolerancia para alinear ciclos entre sondas. |
 | `--min-ciclos-corte` | 3 | Ciclos sin alcance mínimos para contar un corte. |
 | `--gap-corte-ciclos` | 1 | Ciclos alcanzados tolerados dentro de un mismo corte. |
@@ -172,7 +174,10 @@ Por defecto lee la carpeta `path_216630138/` creada en el paso 2 y deja sus resu
 | `--factor-rtt` | 2 | Se marca un camino cuyo RTT mediano supera N veces el de referencia. |
 | `--min-horas-visor` | 1,0 h | El visor solo dibuja ventanas de al menos N horas (los CSV no se filtran). |
 | `--min-rep-recurrente` | 3 | Repeticiones mínimas para agrupar eventos idénticos. |
-| `--incluir-sondas-destino` | desactivado | Por defecto se excluyen las sondas cuyo AS de origen es el AS del destino. |
+| `--max-ciclos-parpadeo` | 3 | Un tramo con alcance por un camino distinto del principal es un parpadeo si dura hasta N ciclos (con intervalos de 3600 s conviene 1 o 2). |
+| `--min-sondas-parpadeo` | 3 | Sondas que parpadean a la vez para mostrar el grupo en el visor por sí solas (también se muestra con destino común N3 o si es recurrente). |
+| `--asn-origen` | — | ASN declarado de sondas, `PROBE=ASN` (por ejemplo `10661=27651`), para usar sin API. |
+| `--incluir-sondas-destino` | desactivado | Por defecto se excluyen las sondas cuyo AS de origen es el AS del destino (sondas de referencia). |
 | `--sin-html` | desactivado | No genera el visor. |
 | `--sin-api` | desactivado | No consulta RIPE Atlas ni RIPEstat. |
 
@@ -186,7 +191,25 @@ Por defecto lee la carpeta `path_216630138/` creada en el paso 2 y deja sus resu
 | `comparativa_eventos_msm<m>.csv` | Eventos de cambio de camino. |
 | `comparativa_cortes_msm<m>.csv` | Cortes de alcance. |
 | `comparativa_rtt_msm<m>.csv` | Caminos con RTT elevado. |
+| `comparativa_parpadeos_msm<m>.csv` | Parpadeos conjuntos de 2 o más sondas; `en_visor` indica si el visor los muestra y `motivo` por qué. |
 | `visor_comparativa_msm<m>.html` | Visor interactivo de la comparativa. |
+
+### 3.3 Cuándo usar `--asn-origen` e `--incluir-sondas-destino`
+
+Una sonda se excluye como **sonda de referencia** si su AS de origen es el AS del destino (una sonda dentro de la red del target). El origen se toma del **ASN declarado** de la sonda (API de RIPE Atlas, `asn_v4` o `asn_v6` según la familia de la medición) y, si no se conoce, del primer AS de la traza.
+
+- **Sonda con acceso directo.** Si los hops previos al destino no tienen ASN (IP privadas o CGNAT en IPv4; ULA o link-local en IPv6), su camino queda en un solo token igual al destino, pero su ASN declarado es otro. El script la **incluye** y el visor la rotula «acceso directo (hops previos sin ASN)», con el ASN declarado en el tooltip y en la tabla de sondas.
+- **Sin acceso a la API.** El ASN declarado no se conoce y esa sonda se excluiría. Se indica a mano: `--asn-origen 10661=27651 60598=27901 65242=52341`. Con `--sin-api` los ASN sin declarar se muestran con asterisco (`AS52304*`).
+- **`--incluir-sondas-destino`** solo hace falta para incluir una sonda realmente dentro del AS destino (ASN declarado igual al del destino), o como recurso cuando no hay ASN declarado conocido.
+
+**Ejemplo (medición IPv4 con tres sondas de acceso directo, sin API)**
+
+```bash
+python3 comparar_caminos_sondas.py -m 223088523 -p 1015745 64447 1017158 15483 60598 30192 65242 10661 65724 \
+  --min-horas 1 --sin-api --asn-origen 10661=27651 60598=27901 65242=52341
+```
+
+Con acceso a la API se omiten `--sin-api` y `--asn-origen`. La sugerencia de `verifica_caminos.py` imprime el comando sin estas opciones, que son opcionales.
 
 ---
 
@@ -214,7 +237,7 @@ traceroutes_msm216630138_prb<sonda>_all_<fecha>.json   (7 archivos, paso 1)
 path_216630138/
   tramos_*, bloques_longitud_*, bloques_longitud_consolidado_*, huecos_*, ingreso_*   (paso 2, por sonda)
   visor_msm216630138_probe<sonda>.html                                                (paso 2, por sonda)
-  comparativa_{exacta,troncal,upstream,eventos,cortes,rtt}_msm216630138.csv           (paso 3)
+  comparativa_{exacta,troncal,upstream,eventos,cortes,rtt,parpadeos}_msm216630138.csv (paso 3)
   visor_comparativa_msm216630138.html                                                 (paso 3)
 owners_asn_cache.json                                                                 (paso 3, caché de nombres de AS)
 ```
