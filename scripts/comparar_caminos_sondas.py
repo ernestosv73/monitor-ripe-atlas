@@ -1339,6 +1339,20 @@ def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, d
         origen_sondas.setdefault(o, []).append(s["id"])
         if s["meta"]["pais"] not in ("", "-"):
             origen_pais.setdefault(o, s["meta"]["pais"])
+    # sondas cuyo camino empieza en el AS destino: acceso directo (hops previos sin ASN) o sonda realmente dentro del AS destino
+    ult = {}
+    for s_ in sondas:
+        for b in s_["bloques"]:
+            t_ = b["ex"].split(" -> ")[-1]
+            ult[t_] = ult.get(t_, 0) + (b["t1"] - b["t0"])
+    as_dest = max(ult, key=ult.get) if ult else None
+    campo_asn = "asn_v6" if ":" in str(target) else "asn_v4"
+    directos = {}
+    for s_ in sondas:
+        if as_dest and s_.get("origen") == as_dest:
+            a_ = str(s_["meta"].get(campo_asn, "-"))
+            conocido = a_.startswith("AS") and not a_.endswith("*")
+            directos[s_["id"]] = {"asn": a_ if conocido else "", "dentro": bool(conocido and a_ == as_dest)}
     tmin = min(b["t0"] for s in sondas for b in s["bloques"])
     tmax = max(b["t1"] for s in sondas for b in s["bloques"])
     return {
@@ -1346,7 +1360,7 @@ def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, d
         "sondas": sondas, "n2": _datos_nivel_visor(df_troncal, min_horas_visor), "n3": _datos_nivel_visor(df_upstream, min_horas_visor),
         "min_horas_visor": min_horas_visor, "eventos": eventos, "owners": owners or {},
         "parpadeos": _parpadeos_visor(parpadeos),
-        "origen_sondas": origen_sondas, "origen_pais": origen_pais,
+        "origen_sondas": origen_sondas, "origen_pais": origen_pais, "directos": directos,
         "repetidos": tokens_repetidos(df_pre),
         "rtt": {"factor": factor_rtt, "ref": ref_rtt, "filas": [
             {"p": r["probe_id"], "camino": r["camino"], "rol": r["rol_camino"], "rtt": float(r["rtt_mediano_ms"]),
@@ -1476,7 +1490,7 @@ const ccColor=c=>{ const i=ccList.indexOf(c); return i<0?'#2563eb':`hsl(${(i*83+
 const ccBadge=c=>(c&&c!=='-')?`<span class="cc" style="background:${ccColor(c)}">${esc(c)}</span>`:'';
 // ---- tabla de sondas
 $('#tbl').innerHTML = '<tr><th>PROBE ID</th><th>ASN Traza</th><th>ASN v4</th><th>ASN v6</th><th>PAÍS</th><th>OWNER / TITULAR DEL AS</th></tr>' +
-  D.sondas.map(s => { const m=s.meta; return `<tr><td><b>${esc(m.probe_id)}</b></td><td>${esc(m.asn_traza)}</td><td>${esc(m.asn_v4)}</td><td>${esc(m.asn_v6)}</td><td>${ccBadge(m.pais)}${esc(CN[m.pais]||m.pais)}</td><td>${esc(m.owner)}</td></tr>`; }).join('');
+  D.sondas.map(s => { const m=s.meta; return `<tr><td><b>${esc(m.probe_id)}</b></td><td>${esc(m.asn_traza)}${(D.directos||{})[m.probe_id]&&!D.directos[m.probe_id].dentro?' <span title="El camino de la sonda empieza en el AS destino porque los hops previos no tienen ASN (IP privadas, CGNAT, ULA o link-local): acceso directo. El ASN propio de la sonda es el declarado (columna ASN v4/v6).">(inferido; hops previos sin ASN)</span>':''}</td><td>${esc(m.asn_v4)}</td><td>${esc(m.asn_v6)}</td><td>${ccBadge(m.pais)}${esc(CN[m.pais]||m.pais)}</td><td>${esc(m.owner)}</td></tr>`; }).join('');
 
 // ---- paneles de resumen
 // sondas de una coincidencia que cambian de camino en el borde de la ventana (entran o salen de él) frente a las que ya estaban en él
@@ -1703,7 +1717,9 @@ function renderGraph(W){
     const r=Math.min(isD?14:isO?11:5+8*Math.sqrt(tot/(2*wmax)),14), cc=D.origen_pais[n]||null, pr=D.origen_sondas[n]||[];
     const fill=isD?'#16a34a':isO?(cc?ccColor(cc):'#2563eb'):isI?'#7c3aed':'#64748b', prTxt=pr.join(', '), prS=prTxt.length>34?prTxt.slice(0,33)+'…':prTxt;
     const on=!(hl||hl2)||nodeHl.has(n), ow=D.owners[n]||'', owt=ow.length>30?ow.slice(0,29)+'…':ow;
-    const tipTxt=`${n}${ow?' · '+ow:''}${cc?' · país de la sonda: '+(CN[cc]||cc):''}${pr.length?' · sondas de origen: '+prTxt:''}`;
+    const DIR=D.directos||{}, prDir=pr.filter(q=>DIR[q]&&!DIR[q].dentro), prIn=pr.filter(q=>DIR[q]&&DIR[q].dentro), prOrg=pr.filter(q=>!DIR[q]);
+    const asnTxt=q=>q+(DIR[q].asn?' ('+DIR[q].asn+')':' (ASN declarado desconocido)');
+    const tipTxt=`${n}${ow?' · '+ow:''}${cc?' · país de la sonda: '+(CN[cc]||cc):''}${prOrg.length?' · sondas de origen: '+prOrg.join(', '):''}${prDir.length?' · acceso directo (hops previos sin ASN; el AS entre paréntesis es el declarado de la sonda): '+prDir.map(asnTxt).join(', '):''}${prIn.length?' · sondas dentro del AS destino: '+prIn.join(', '):''}`;
     o+=`<g><title>${esc(tipTxt)}</title><circle cx="${x}" cy="${y}" r="${r}" fill="${fill}" fill-opacity="${on?1:.25}" ${nodeHl.has(n)?'stroke="#f59e0b" stroke-width="3"':(rep[n]?'stroke="#dc2626" stroke-width="2" stroke-dasharray="3 2"':'')}/>`+
        (cc? `<text x="${x}" y="${y+3}" text-anchor="middle" font-size="8" font-weight="700" fill="#fff" fill-opacity="${on?1:.4}" pointer-events="none">${esc(cc)}</text>`:'');
     const op=on?1:.35;
@@ -1715,7 +1731,7 @@ function renderGraph(W){
               (verOw?`<text x="${x+r+4}" y="${y+14}" text-anchor="start" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+`</g>`; }
       else o+=`<text x="${x}" y="${y-r-4}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1c2330" fill-opacity="${op}">${nm}</text>`+
               (verOw?`<text x="${x}" y="${y-r-15}" text-anchor="middle" font-size="9" fill="#475569" fill-opacity="${op}">${esc(owt)}</text>`:'')+
-              (isD&&prS?`<text x="${x}" y="${y+r+12}" text-anchor="middle" font-size="9" font-weight="600" fill="#1d4ed8" fill-opacity="${op}">origen de sonda${pr.length>1?'s':''}: ${esc(prS)}</text>`:'')+(denso[n]&&!isD?'':`</g>`); } });
+              (isD? [[prOrg,'origen de sonda'+(prOrg.length>1?'s':'')],[prDir,'acceso directo (hops previos sin ASN)'],[prIn,'sonda'+(prIn.length>1?'s':'')+' dentro del AS destino']].filter(e=>e[0].length).map((e,k)=>{ const t=e[0].join(', '); return `<text x="${x+RMg-6}" y="${y+r+12+11*k}" text-anchor="end" font-size="9" font-weight="600" fill="#1d4ed8" fill-opacity="${op}">${esc(e[1])}: ${esc(t.length>34?t.slice(0,33)+'…':t)}</text>`; }).join('') :'')+(denso[n]&&!isD?'':`</g>`); } });
   gs.innerHTML=o;
   const gl=$('#gleg'), lsw=(st)=>`<svg width="34" height="10" style="vertical-align:middle;margin:0 4px"><line x1="1" x2="33" y1="5" y2="5" ${st} stroke-width="4" stroke-linecap="round"/></svg>`;
   const lp=[];
@@ -1920,12 +1936,15 @@ def main():
         partes.append(restar_cortes(df, cortes))
     df_pre = pd.concat(pre, ignore_index=True)      # bloques completos (para eventos y resumen)
     df_all = pd.concat(partes, ignore_index=True)   # bloques sin los cortes (para ventanas)
+    man = {}
+    for kv in (args.asn_origen or []):
+        k, _, v = kv.partition("=")
+        man[k.strip()] = "AS" + v.strip().upper().lstrip("AS")
+    for m_ in metadatos:   # el ASN indicado con --asn-origen es el declarado: se muestra como tal (sin asterisco)
+        if str(m_["probe_id"]) in man:
+            m_["asn_v6" if ":" in str(target_global) else "asn_v4"] = man[str(m_["probe_id"])]
     declarados = {}
     if not args.incluir_sondas_destino:
-        man = {}
-        for kv in (args.asn_origen or []):
-            k, _, v = kv.partition("=")
-            man[k.strip()] = "AS" + v.strip().upper().lstrip("AS")
         ipv6 = ":" in str(target_global)
         for pid in sorted(df_pre["probe_id"].astype(str).unique()):
             a = asn_declarado_sonda(pid, ipv6, not args.sin_api, man)
