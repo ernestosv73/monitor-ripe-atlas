@@ -10,7 +10,7 @@ Salidas:
   - Ventanas compartidas en 3 niveles (N1 camino exacto, N2 troncal/IXP, N3 upstream de entrada)
   - Eventos simultáneos (puntos de cambio y cortes alineados en el tiempo entre sondas)
   - Cortes sin alcance (por sonda y simultáneos)
-  - CSVs: comparativa_{exacta,troncal,upstream,eventos,cortes,rtt}_msm<id>.csv (en path_<id>/ junto a los de verifica_caminos.py)
+  - CSVs: comparativa_{exacta,troncal,upstream,eventos,cortes,rtt,parpadeos}_msm<id>.csv (en path_<id>/ junto a los de verifica_caminos.py)
 """
 import argparse
 import json
@@ -401,6 +401,149 @@ def cortes_breves_simultaneos(cortes, breves, intervalo_s, tol_seg, min_sondas=3
 
 
 # ----------------------------------------------------------------------------------------------
+# Parpadeos conjuntos: tramos breves CON alcance por un camino distinto del principal, a la vez en varias sondas
+# ----------------------------------------------------------------------------------------------
+def cargar_parpadeos_sonda(msm_id: int, pid: str, intervalo_s: int, max_ciclos: int = 3) -> list:
+    """
+    Tramos breves (<= max_ciclos ciclos) de una sonda que llegan al destino por un camino distinto de su camino modal
+    (el de más ciclos alcanzados). Devuelve [(inicio, fin_ef, ciclos, camino)] con fin_ef = último ciclo + un intervalo.
+    Sale de tramos_msm<m>_probe<p>.csv (verifica_caminos.py); los bloques sostenidos no los contienen.
+    """
+    ruta = _ruta(f"tramos_msm{msm_id}_probe{pid}.csv")
+    if not os.path.exists(ruta):
+        return []
+    t = pd.read_csv(ruta)
+    t = t[t["estado_alcance"] == "ALCANZADO"].copy()
+    if t.empty:
+        return []
+    t["ciclos"] = t["ciclos"].astype(int)
+    modal = t.groupby("as_ixp_path")["ciclos"].sum().idxmax()
+    t = t[(t["as_ixp_path"] != modal) & (t["ciclos"] <= max_ciclos)]
+    delta = pd.Timedelta(seconds=intervalo_s)
+    return [(pd.Timestamp(r["inicio"]), pd.Timestamp(r["fin"]) + delta, int(r["ciclos"]), str(r["as_ixp_path"])) for _, r in t.iterrows()]
+
+
+def _upstream_parpadeo(camino: str, origen: str) -> str:
+    """Upstream (últimos 2 tokens) del camino de un parpadeo; quita el AS de origen de la sonda si encabeza la traza."""
+    tk = tokens_camino(camino)
+    if tk and tk[0] == origen:
+        tk = tk[1:]
+    if len(tk) <= 1:
+        return f"DIRECTO -> {tk[-1]}" if tk else str(camino)
+    return " -> ".join(tk[-2:])
+
+
+def calcular_parpadeos_conjuntos(parp_por_sonda: dict, df_pre, intervalo_s: int, tol_seg: int, min_sondas: int = 3, min_rep: int = 3):
+    """
+    Agrupa los parpadeos (ver cargar_parpadeos_sonda) que empiezan a la vez (<= 2 intervalos) en >= 2 sondas y que ocurren
+    dentro de su camino PRINCIPAL. Un grupo se muestra en el visor si cumple alguno de:
+      - 'n_sondas':  participan >= min_sondas sondas;
+      - 'destino_comun': >= 2 sondas parpadean hacia el mismo upstream N3;
+      - 'recurrente': el mismo conjunto de (sonda, camino) se repite >= min_rep veces.
+    Devuelve una lista de dicts en orden cronológico (todos los grupos con >= 2 sondas; 'motivo' vacío = coincidencia probable).
+    """
+    origen = {}
+    for pid, g in df_pre.groupby("probe_id"):
+        dur = {}
+        for _, r in g.iterrows():
+            tk = tokens_camino(r["camino_exacto"])
+            if tk:
+                dur[tk[0]] = dur.get(tk[0], 0) + (r["dt_fin_ef"] - r["dt_inicio"]).total_seconds()
+        origen[pid] = max(dur, key=dur.get) if dur else ""
+
+    def en_principal(pid, t):
+        g = df_pre[df_pre["probe_id"] == pid]
+        return bool(((g["dt_inicio"] <= t) & (t < g["dt_fin_ef"]) & (g["rol_camino"] == "PRINCIPAL")).any())
+
+    ev = []
+    for pid, lst in parp_por_sonda.items():
+        for t0, t1, ciclos, camino in lst:
+            if en_principal(pid, t0):
+                ev.append((t0, t1, pid, ciclos, camino))
+    ev.sort(key=lambda e: e[0])
+    ventana = pd.Timedelta(seconds=2 * intervalo_s + tol_seg)
+    cl = []
+    for e in ev:
+        if cl and e[0] - cl[-1][0][0] <= ventana:
+            cl[-1].append(e)
+        else:
+            cl.append([e])
+    grupos = []
+    for g in cl:
+        por_sonda = {}
+        for t0, t1, pid, ciclos, camino in g:
+            d = por_sonda.setdefault(pid, {"p": pid, "t0": t0, "t1": t1, "ciclos": 0, "caminos": []})
+            d["t0"], d["t1"] = min(d["t0"], t0), max(d["t1"], t1)
+            d["ciclos"] += ciclos
+            if camino not in d["caminos"]:
+                d["caminos"].append(camino)
+        if len(por_sonda) < 2:
+            continue
+        sondas = sorted(por_sonda.values(), key=lambda d: d["p"])
+        for d in sondas:
+            d["camino"] = " | ".join(d["caminos"])
+            d["up"] = _upstream_parpadeo(d["caminos"][0], origen.get(d["p"], ""))
+        t0 = min(d["t0"] for d in sondas)
+        ups = {}
+        for d in sondas:
+            ups.setdefault(d["up"], []).append(d["p"])
+        comun = max(ups.items(), key=lambda kv: len(kv[1]))
+        dest_comun = comun[0] if len(comun[1]) >= 2 else ""
+        nact = int(((df_pre["dt_inicio"] <= t0) & (t0 < df_pre["dt_fin_ef"])).groupby(df_pre["probe_id"]).any().sum())
+        grupos.append({"t0": t0, "t1": max(d["t1"] for d in sondas), "sondas": sondas, "nact": nact,
+                       "dest3": dest_comun, "clave": frozenset((d["p"], d["camino"]) for d in sondas)})
+    cuenta = {}
+    for g in grupos:
+        cuenta[g["clave"]] = cuenta.get(g["clave"], 0) + 1
+    rec_ids = {}
+    for i, g in enumerate(grupos, 1):
+        g["id"] = f"F{i}"
+        motivo = []
+        if len(g["sondas"]) >= min_sondas:
+            motivo.append(f"{len(g['sondas'])} sondas")
+        if g["dest3"]:
+            motivo.append(f"destino común N3 ({g['dest3']})")
+        g["nrep"] = cuenta[g["clave"]]
+        g["rec"] = ""
+        if g["nrep"] >= min_rep:
+            g["rec"] = rec_ids.setdefault(g["clave"], f"FR{len(rec_ids) + 1}")
+            motivo.append(f"recurrente {g['rec']} ({g['nrep']} veces)")
+        g["motivo"] = motivo
+    return grupos
+
+
+def imprimir_parpadeos_cli(grupos, msm_id, intervalo_s):
+    vis = [g for g in grupos if g["motivo"]]
+    print(LINEA)
+    print(f" PARPADEOS CONJUNTOS (tramos de 1-3 ciclos CON alcance, por un camino distinto del principal, en >= 2 sondas a la vez) | MSM ID: {msm_id}")
+    print(LINEA)
+    if not vis:
+        print(" (ninguno cumple los criterios: >= 3 sondas, destino común N3 o recurrencia)")
+    for g in vis:
+        print(f" {g['id']:<4}| {g['t0']} -> {g['t1']} | {len(g['sondas'])}/{g['nact']} sondas | {' · '.join(g['motivo'])}")
+        for d in g["sondas"]:
+            print(f"      {d['p']:<8}: {d['ciclos']} ciclo(s) | {d['camino']}")
+    ocultos = len(grupos) - len(vis)
+    if ocultos:
+        print(f" * {ocultos} grupo(s) de 2 sondas sin destino común ni recurrencia (coincidencia probable): solo en el CSV.")
+    print(" * Estos tramos no están en los bloques ni en las ventanas ni en los eventos: son cambios de camino breves que vuelven al principal.")
+    print(LINEA)
+
+
+def exportar_parpadeos_csv(grupos, ruta):
+    cols = ["grupo_id", "inicio", "fin", "duracion_min", "n_sondas", "n_activas", "sondas_ids", "ciclos_por_sonda", "caminos_por_sonda",
+            "destino_comun_upstream", "motivo", "recurrente", "en_visor"]
+    filas = [{
+        "grupo_id": g["id"], "inicio": g["t0"], "fin": g["t1"], "duracion_min": round((g["t1"] - g["t0"]).total_seconds() / 60, 1),
+        "n_sondas": len(g["sondas"]), "n_activas": g["nact"], "sondas_ids": ", ".join(d["p"] for d in g["sondas"]),
+        "ciclos_por_sonda": "; ".join(f"{d['p']}:{d['ciclos']}" for d in g["sondas"]),
+        "caminos_por_sonda": "; ".join(f"{d['p']}: {d['camino']}" for d in g["sondas"]),
+        "destino_comun_upstream": g["dest3"], "motivo": "; ".join(g["motivo"]), "recurrente": g["rec"], "en_visor": "si" if g["motivo"] else "no",
+    } for g in grupos]
+    pd.DataFrame(filas, columns=cols).to_csv(ruta, index=False, encoding="utf-8")
+
+
+# ----------------------------------------------------------------------------------------------
 # Alternas que son silencios del camino principal
 # ----------------------------------------------------------------------------------------------
 def _es_subsecuencia_propia(alt: list, principal: list) -> bool:
@@ -788,12 +931,27 @@ def agrupar_eventos_recurrentes(df_ev, min_rep: int = MIN_REP_RECURRENTE):
     return df_ev, grupos
 
 
-def identificar_sondas_destino(df_pre) -> dict:
+def asn_declarado_sonda(probe_id: str, es_ipv6: bool, usar_api: bool, manual: dict):
+    """ASN declarado de la sonda ('AS123'): primero --asn-origen, luego la API de RIPE Atlas; None si no se conoce."""
+    pid = str(probe_id)
+    if pid in manual:
+        return manual[pid]
+    if usar_api:
+        d = consultar_json_url(f"https://atlas.ripe.net/api/v2/probes/{pid}/")
+        if d and d.get("asn_v6" if es_ipv6 else "asn_v4"):
+            return f"AS{d['asn_v6' if es_ipv6 else 'asn_v4']}"
+    return None
+
+
+def identificar_sondas_destino(df_pre, declarados=None) -> dict:
     """
     Sondas cuyo AS de origen es el AS del destino (p. ej. una sonda dentro de la red del target).
-    AS del destino = último token más frecuente (ponderado por ciclos); origen de cada sonda = primer token
-    que más ciclos ocupa. Esas sondas son una referencia, no un camino comparable: devuelve {probe_id: AS}.
+    AS del destino = último token más frecuente (ponderado por ciclos). Origen de cada sonda = su ASN declarado
+    (`declarados`, de la API o de --asn-origen) si se conoce; si no, el primer token que más ciclos ocupa en la traza.
+    Con ASN declarado distinto del destino la sonda NO se excluye aunque su traza empiece en el AS destino (hops previos
+    con IP privada/CGNAT sin ASN: camino DIRECTO). Esas sondas son una referencia, no un camino comparable: {probe_id: AS}.
     """
+    declarados = declarados or {}
     ult, orig = {}, {}
     for _, r in df_pre.iterrows():
         toks = r["camino_exacto"].split(" -> ")
@@ -803,7 +961,8 @@ def identificar_sondas_destino(df_pre) -> dict:
     if not ult:
         return {}
     as_destino = max(ult, key=ult.get)
-    return {p: as_destino for p, d in orig.items() if max(d, key=d.get) == as_destino}
+    return {p: as_destino for p, d in orig.items()
+            if (declarados.get(str(p)) or max(d, key=d.get)) == as_destino}
 
 
 def tokens_repetidos(df_pre) -> dict:
@@ -1112,7 +1271,32 @@ def _datos_nivel_visor(df_n, min_horas_visor: float = 0.0) -> dict:
     return {"ventanas": vent, "resumen": resumen}
 
 
-def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, df_troncal, df_upstream, df_ev, intervalo_s, min_horas_visor=0.0, owners=None, df_rtt=None, factor_rtt=2.0, ref_rtt="mediana") -> dict:
+def _parpadeos_visor(grupos) -> list:
+    """Parpadeos conjuntos visibles en el visor: los de >= 3 sondas o destino común van sueltos (F#); los recurrentes se
+    agrupan en un solo elemento (FR#) con todas sus ocurrencias."""
+    sal, rec = [], {}
+    for g in grupos or []:
+        if not g["motivo"]:
+            continue
+        ses = [{"p": d["p"], "t0": _ms(d["t0"]), "t1": _ms(d["t1"]), "ciclos": d["ciclos"], "camino": d["camino"], "up": d["up"]} for d in g["sondas"]]
+        if g["rec"]:
+            r = rec.get(g["rec"])
+            if r is None:
+                r = rec[g["rec"]] = {"id": g["rec"], "t0": _ms(g["t0"]), "t1": _ms(g["t1"]), "n": len(ses), "nact": g["nact"],
+                                     "sondas": ses, "dest3": g["dest3"], "motivo": [], "rec": g["rec"], "nrep": g["nrep"], "occ": []}
+                sal.append(r)
+            r["t1"] = _ms(g["t1"])
+            r["occ"].append({"id": g["id"], "t0": _ms(g["t0"]), "t1": _ms(g["t1"]), "c": "; ".join(f"{d['p']}:{d['ciclos']}" for d in g["sondas"])})
+            for m in g["motivo"]:
+                if m not in r["motivo"]:
+                    r["motivo"].append(m)
+        else:
+            sal.append({"id": g["id"], "t0": _ms(g["t0"]), "t1": _ms(g["t1"]), "n": len(ses), "nact": g["nact"], "sondas": ses,
+                        "dest3": g["dest3"], "motivo": g["motivo"], "rec": "", "nrep": g["nrep"], "occ": []})
+    return sorted(sal, key=lambda x: x["t0"])
+
+
+def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, df_troncal, df_upstream, df_ev, intervalo_s, min_horas_visor=0.0, owners=None, df_rtt=None, factor_rtt=2.0, ref_rtt="mediana", parpadeos=None) -> dict:
     rtt_x = {}
     if df_rtt is not None and not df_rtt.empty:
         rtt_x = {(r["probe_id"], r["camino"]): float(r["veces_ref"]) for _, r in df_rtt[df_rtt["rtt_elevado"]].iterrows()}
@@ -1161,6 +1345,7 @@ def construir_datos_visor(msm_id, target, metadatos, df_pre, cortes_por_sonda, d
         "msm": msm_id, "target": target, "intervalo_s": intervalo_s, "tmin": tmin, "tmax": tmax,
         "sondas": sondas, "n2": _datos_nivel_visor(df_troncal, min_horas_visor), "n3": _datos_nivel_visor(df_upstream, min_horas_visor),
         "min_horas_visor": min_horas_visor, "eventos": eventos, "owners": owners or {},
+        "parpadeos": _parpadeos_visor(parpadeos),
         "origen_sondas": origen_sondas, "origen_pais": origen_pais,
         "repetidos": tokens_repetidos(df_pre),
         "rtt": {"factor": factor_rtt, "ref": ref_rtt, "filas": [
@@ -1225,7 +1410,7 @@ svg text{font-family:inherit}
 .lg i{width:12px;height:12px;border-radius:3px;display:inline-block;flex:none}
 button{font:inherit;padding:1px 8px;border:1px solid #b8c0cc;border-radius:4px;background:#fff;cursor:pointer}button:hover{background:#eef3ff}
 #epp{flex:1.5 1 0;min-height:240px}
-.it .t.CAMBIO{background:#fde0d0}.it .t.SINALC{background:#fbd5d5}.it .t.MIXTO{background:#e6dcf5}
+.it .t.PARP{background:#ffe9b3}.it .t.CAMBIO{background:#fde0d0}.it .t.SINALC{background:#fbd5d5}.it .t.MIXTO{background:#e6dcf5}
 .it .note{font-size:10px;color:#667;margin-top:2px}
 #epn{padding:4px 8px;font-size:11px;color:#455;background:#fffdf3;border-bottom:1px solid #eef0f3}
 #tip{position:fixed;pointer-events:none;background:#101826;color:#fff;padding:5px 8px;border-radius:5px;font-size:11px;max-width:460px;display:none;z-index:10;white-space:pre-wrap}
@@ -1382,15 +1567,18 @@ const EP = (() => {
 })();
 { let m=0, sv=0; EP.forEach(e=>{ e.id = e.sinc? 'M'+(++m) : 'S'+(++sv); }); }
 const TIPOEP = {CAMBIO:'CAMBIO DE CAMINO', SINALC:'SIN ALCANCE', MIXTO:'MIXTO'};
+const PAR = D.parpadeos || [];   // parpadeos conjuntos (F#): tramos de 1-3 ciclos con alcance por otro camino, a la vez en varias sondas
 let epAll = false;
 function buildEp(){
   const box=$('#eps'), sin=EP.filter(e=>e.sinc), sol=EP.filter(e=>!e.sinc), c=k=>sin.filter(e=>e.tipo===k).length;
-  $('#eph').textContent = `Episodios multisonda: ${sin.length} sincrónicos (${c('CAMBIO')} cambio de camino · ${c('MIXTO')} mixtos · ${c('SINALC')} sin alcance) · ${sol.length} solapados`;
+  $('#eph').textContent = `Episodios multisonda: ${sin.length} sincrónicos (${c('CAMBIO')} cambio de camino · ${c('MIXTO')} mixtos · ${c('SINALC')} sin alcance) · ${sol.length} solapados`+(PAR.length?` · ${PAR.length} parpadeos conjuntos`:'');
   $('#epn').innerHTML = '<b>Episodio</b> = intervalo con ≥ 2 sondas fuera de su camino principal (desvío o corte); contiene eventos E# (instantes de cambio). '+
     '<b>M#</b> sincrónico: ≥ 2 sondas salen a la vez (posible causa común). <b>S#</b> solapado: coinciden, pero una ya estaba fuera. '+
+    '<b>F#</b> parpadeo conjunto: ≥ 2 sondas llegan por otro camino durante 1-3 ciclos, a la vez (≥ 3 sondas, destino común N3 o recurrente; no es un episodio). '+
     `<label style="white-space:nowrap"><input type="checkbox" id="epall"${epAll?' checked':''}> mostrar solapados (${sol.length})</label>`;
   $('#epall').onchange = ev => { epAll = ev.target.checked; if(!epAll && sel && sel.type==='ep' && !EP[sel.i].sinc) sel=null; buildEp(); markRelated(); render(); };
   box.innerHTML='';
+  const its=[];
   EP.forEach((e,i)=>{
     if(!e.sinc && !epAll) return;
     const d=document.createElement('div'); d.className='it ev'+(sel&&sel.type==='ep'&&sel.i===i?' sel':''); d.dataset.k='ep:'+i;
@@ -1398,9 +1586,19 @@ function buildEp(){
       `<div class="p c">${esc(e.kinds.join(', '))} · eventos: ${e.evs.length? e.evs.join(', ') : '—'}</div>`+
       `<div class="d">${e.sondas.map(q=>`<div><b>${esc(q.p)}</b>: ${esc(q.kinds.join(' + '))} · ${q.antes?'desde '+fdt(q.t0)+' (ya estaba fuera)':fdt(q.t0)} → ${fdt(q.t1)}${q.sigue?' <b>(sigue fuera tras el episodio)</b>':''}</div>`).join('')}</div>`;
     d.onclick=()=>select({type:'ep', i});
-    box.appendChild(d);
+    its.push([e.t0,d]);
   });
-  if(!box.children.length) box.innerHTML='<div class="c">(no hay episodios sincrónicos)</div>';
+  PAR.forEach((g,i)=>{
+    const d=document.createElement('div'); d.className='it ev'+(sel&&sel.type==='pj'&&sel.i===i?' sel':''); d.dataset.k='pj:'+i;
+    const rc=g.occ.length>0;
+    d.innerHTML = `<div class="h"><span class="k">${g.id}</span><b>${fdt(g.t0)} → ${fdt(g.t1)}</b><span>${rc? g.occ.length+' veces · '+g.n+' sondas' : Math.round((g.t1-g.t0)/60e3)+' min · '+g.n+'/'+g.nact+' sondas'}</span><span class="t PARP">PARPADEO CONJUNTO${rc?' RECURRENTE':''}</span></div>`+
+      `<div class="p c">${esc(g.motivo.join(' · '))}</div>`+
+      `<div class="d">${rc? g.occ.map(o=>`<div>${o.id}: ${fdt(o.t0)} → ${fdt(o.t1)} · ${esc(o.c)}</div>`).join('')+'<div class="c">caminos:</div>' : ''}${g.sondas.map(q=>`<div><b>${esc(q.p)}</b>: ${rc?'':q.ciclos+' ciclo(s) · '}${esc(q.camino)}</div>`).join('')}</div>`;
+    d.onclick=()=>select({type:'pj', i});
+    its.push([g.t0,d]);
+  });
+  its.sort((a,b)=>a[0]-b[0]).forEach(([,d])=>box.appendChild(d));
+  if(!box.children.length) box.innerHTML='<div class="c">(no hay episodios sincrónicos ni parpadeos conjuntos)</div>';
 }
 buildEp();
 const cutOp = (s,c) => { if(!(sel&&sel.type==='ep')) return ''; const e=EP[sel.i]; return (e.p.includes(s.id) && c.t0<e.t1 && c.t1>e.t0)? '' : ' opacity=".2"'; };
@@ -1420,6 +1618,7 @@ function select(s){
     const k = sel.type==='path' ? 'path:'+sel.p : sel.type+':'+sel.i;
     document.querySelectorAll('[data-k]').forEach(x => { if(x.dataset.k===k) { x.classList.add('sel'); x.scrollIntoView({block:'nearest'}); } });
     if(sel.type==='ev' && $('#zev').checked){ const e=D.eventos[sel.i]; setView(e.t-36*3600e3, e.t+36*3600e3); }
+    if(sel.type==='pj' && $('#zev').checked){ const g=PAR[sel.i], m=(g.t0+g.t1)/2, hw=Math.max(18*3600e3,(g.t1-g.t0)*.6); setView(m-hw, m+hw); }
     if(sel.type==='ep' && $('#zev').checked){ const e=EP[sel.i], m=(e.t0+e.t1)/2, hw=Math.max(24*3600e3,(e.t1-e.t0)*.75); setView(m-hw, m+hw); }
   }
   markRelated();
@@ -1545,6 +1744,7 @@ function renderTimeline(W){
   else if(sel && sel.type==='path'){ D.sondas.forEach(s=>s.bloques.forEach(bk=>{ if(bk.ex===sel.p) ivs.push([bk.t0,bk.t1,`${s.id}: ${fmt(bk.t0)} → ${fmt(bk.t1)}`]); })); }
   else if(sel && sel.type==='ev'){ evT=D.eventos[sel.i]; }
   else if(sel && sel.type==='ep'){ const e=EP[sel.i]; ivs=[[e.t0,e.t1,`${e.id}: ${fmt(e.t0)} → ${fmt(e.t1)} (${e.h.toFixed(1)} h) [${e.p.join(', ')}]`]]; }
+  else if(sel && sel.type==='pj'){ const g=PAR[sel.i]; ivs=(g.occ.length? g.occ : [g]).map(o=>[o.t0,o.t1,`${g.id}${g.occ.length?' ('+o.id+')':''}: ${fmt(o.t0)} → ${fmt(o.t1)} [${g.sondas.map(q=>q.p).join(', ')}]`]); }
   ivs.forEach(([t0,t1,tx])=>{ const x0=X(t0), x1=X(t1); o+=`<rect x="${x0}" y="${BY}" width="${Math.max(x1-x0,2)}" height="${BH}" fill="#f59e0b" stroke="#b45309" stroke-width=".8"><title>${esc(tx)}</title></rect>`; });
   if(evT){ const xx=X(evT.t); o+=`<line x1="${xx}" x2="${xx}" y1="${BY-12}" y2="${BY+BH+4}" stroke="#c0392b" stroke-width="2.4"/><text x="${Math.min(xx+4,b-120)}" y="${BY-14}" font-size="11" font-weight="700" fill="#c0392b">${esc(evT.id)} ${fmt(evT.t)}</text>`; }
   // eventos conocidos (marcas tenues) y tramo visible
@@ -1566,13 +1766,14 @@ function render(){
   let t=Math.ceil(view[0]/st)*st;
   for(; t<=view[1]; t+=st){ const xx=x(t); o+=`<line x1="${xx}" x2="${xx}" y1="${TM-4}" y2="${H-6}" stroke="#e6e9ee"/><text x="${xx+3}" y="${TM-10}" font-size="10" fill="#667">${st<86400e3? fmt(t).slice(5):fmtd(t)}</text>`; }
   // selección -> intervalos brillantes por sonda
-  let bright=null, bands=[], dimAll=false, evSel=null, epSel=null;
+  let bright=null, bands=[], dimAll=false, evSel=null, epSel=null, parSel=null;
   if(sel && (sel.type==='n2'||sel.type==='n3')){
     const L=D[sel.type], g=L.resumen[sel.i]; bright={}; dimAll=true;
     g.idx.forEach(i=>{ const w=L.ventanas[i]; bands.push(w); w.p.forEach(p=>(bright[p] ||= []).push([w.t0,w.t1])); });
   } else if(sel && sel.type==='path'){ dimAll=true; }
   else if(sel && sel.type==='ev'){ evSel=D.eventos[sel.i]; dimAll=true; }
   else if(sel && sel.type==='ep'){ epSel=EP[sel.i]; dimAll=true; bands.push({t0:epSel.t0,t1:epSel.t1}); }
+  else if(sel && sel.type==='pj'){ parSel=PAR[sel.i]; (parSel.occ.length? parSel.occ : [parSel]).forEach(o=>bands.push({t0:o.t0,t1:o.t1,minw:6})); }
   const dimOp=.2;
   const tips=[];
   const tipIdx=s=>{tips.push(s); return tips.length-1;};
@@ -1615,13 +1816,16 @@ function render(){
   });
   // bandas de ventanas
   bands.forEach(w=>{ if(!inV(w.t0,w.t1)) return; const a=x(cl(w.t0)), bb=x(cl(w.t1));
-    o+=`<rect x="${a}" y="${TM-4}" width="${Math.max(bb-a,1.5)}" height="${H-TM-4}" fill="#ffc400" fill-opacity=".16" stroke="#d9a400" stroke-opacity=".6" pointer-events="none"/>`; });
+    o+=`<rect x="${a}" y="${TM-4}" width="${Math.max(bb-a,w.minw||1.5)}" height="${H-TM-4}" fill="#ffc400" fill-opacity=".16" stroke="#d9a400" stroke-opacity=".6" pointer-events="none"/>`; });
   // línea de evento
   if(evSel && evSel.t>=view[0] && evSel.t<=view[1]){
     const xx=x(evSel.t); o+=`<line x1="${xx}" x2="${xx}" y1="${TM-6}" y2="${H-4}" stroke="#c0392b" stroke-width="1.6" stroke-dasharray="5 3" pointer-events="none"/><text x="${xx+4}" y="11" font-size="11" font-weight="700" fill="#c0392b">${esc(evSel.id)} ${fmt(evSel.t)}</text>`;
     evSel.trans.forEach(q=>{ const r=rowOf[q.p]; if(r===undefined) return; o+=`<circle cx="${xx}" cy="${y(r)+RH/2}" r="6" fill="#fff" stroke="#c0392b" stroke-width="2.5" pointer-events="none"/>`; });
     evSel.sin.forEach(q=>{ const r=rowOf[q[0]]; if(r===undefined) return; o+=`<circle cx="${xx}" cy="${y(r)+RH/2}" r="4" fill="none" stroke="#889" stroke-width="1.5" pointer-events="none"/>`; });
   }
+  if(parSel){ (parSel.occ.length? parSel.occ : [parSel]).forEach((oc,k)=>{ if(oc.t0<view[0]||oc.t0>view[1]) return;
+    const xx=x(oc.t0); if(k===0||!parSel.occ.length) o+=`<text x="${xx+8}" y="11" font-size="11" font-weight="700" fill="#b45309">${esc(parSel.id)} ${fmt(oc.t0)}</text>`;
+    parSel.sondas.forEach(q=>{ const r=rowOf[q.p]; if(r===undefined) return; o+=`<circle cx="${xx}" cy="${y(r)+RH/2}" r="6" fill="#fff" stroke="#d9a400" stroke-width="2.5" pointer-events="none"/>`; }); }); }
   if(soloDv) o+=`<text x="${LM}" y="11" font-size="11" font-weight="700" fill="#7a4a00">solo desvíos: tramos principales atenuados · alternos con borde negro (mín. 3 px) · cortes rayados</text>`;
   svg.innerHTML=o; svg._tips=tips;
   renderTimeline(W);
@@ -1669,8 +1873,15 @@ def main():
     ap.add_argument("--sin-html", action="store_true", help="No generar el visor HTML")
     ap.add_argument("--incluir-sondas-destino", action="store_true",
                     help="No excluir de ventanas y eventos las sondas cuyo AS de origen es el AS del destino")
+    ap.add_argument("--asn-origen", nargs="+", metavar="PROBE=ASN", default=None,
+                    help="ASN de origen declarado de sondas (p. ej. 10661=27651) cuando no hay API; evita excluir como 'sonda destino' "
+                         "a una sonda con hops privados/CGNAT cuyo camino parece empezar en el AS destino")
     ap.add_argument("--min-rep-recurrente", type=int, default=MIN_REP_RECURRENTE,
                     help="Repeticiones mínimas para agrupar eventos idénticos (default 3)")
+    ap.add_argument("--max-ciclos-parpadeo", type=int, default=3,
+                    help="Un tramo con alcance por un camino distinto del principal es un parpadeo si dura <= N ciclos (default 3)")
+    ap.add_argument("--min-sondas-parpadeo", type=int, default=3,
+                    help="Sondas que parpadean a la vez para mostrar el grupo en el visor por sí solas (default 3; también se muestran con destino común N3 o recurrentes)")
     ap.add_argument("--usar-sin-consolidar", action="store_true", help="Leer bloques_longitud_*.csv en lugar del consolidado")
     ap.add_argument("--sin-api", action="store_true", help="No consultar RIPE Atlas / RIPEstat (metadatos de sondas)")
     args = ap.parse_args()
@@ -1709,9 +1920,21 @@ def main():
         partes.append(restar_cortes(df, cortes))
     df_pre = pd.concat(pre, ignore_index=True)      # bloques completos (para eventos y resumen)
     df_all = pd.concat(partes, ignore_index=True)   # bloques sin los cortes (para ventanas)
-    sondas_destino = {} if args.incluir_sondas_destino else identificar_sondas_destino(df_pre)
+    declarados = {}
+    if not args.incluir_sondas_destino:
+        man = {}
+        for kv in (args.asn_origen or []):
+            k, _, v = kv.partition("=")
+            man[k.strip()] = "AS" + v.strip().upper().lstrip("AS")
+        ipv6 = ":" in str(target_global)
+        for pid in sorted(df_pre["probe_id"].astype(str).unique()):
+            a = asn_declarado_sonda(pid, ipv6, not args.sin_api, man)
+            if a:
+                declarados[pid] = a
+    sondas_destino = {} if args.incluir_sondas_destino else identificar_sondas_destino(df_pre, declarados)
     for p, a in sondas_destino.items():
-        print(f"[INFO] Sonda {p}: su origen es {a}, el AS del destino -> sonda de referencia, se excluye de ventanas y eventos "
+        fuente = f"ASN declarado {declarados[str(p)]}" if str(p) in declarados else "origen inferido de la traza (sin ASN declarado: use la API o --asn-origen PROBE=ASN)"
+        print(f"[INFO] Sonda {p}: su origen es {a}, el AS del destino ({fuente}) -> sonda de referencia, se excluye de ventanas y eventos "
               f"(use --incluir-sondas-destino para incluirla).")
     if sondas_destino:
         df_all = df_all[~df_all["probe_id"].isin(sondas_destino)].reset_index(drop=True)
@@ -1784,12 +2007,21 @@ def main():
         print(" * Estos cortes cortos no figuran en las ventanas ni en los eventos: no atribuya 'sin cambio' a una sonda que aparece aquí.")
         print(LINEA)
 
+    parp_por_sonda = {pid: cargar_parpadeos_sonda(msm_id, pid, intervalo_s, args.max_ciclos_parpadeo)
+                      for pid in probe_ids if pid not in sondas_destino}
+    grupos_parp = calcular_parpadeos_conjuntos(parp_por_sonda, df_pre[~df_pre["probe_id"].isin(sondas_destino)], intervalo_s,
+                                               args.tolerancia_seg, args.min_sondas_parpadeo, args.min_rep_recurrente)
+    imprimir_parpadeos_cli(grupos_parp, msm_id, intervalo_s)
+    ruta_parp = _ruta_sal(f"comparativa_parpadeos_msm{msm_id}.csv")
+    exportar_parpadeos_csv(grupos_parp, ruta_parp)
+    print(f" [OK] CSV parpadeos exportado en: {ruta_parp}\n")
+
     if not args.sin_html:
         ruta_html = args.html or _ruta_sal(f"visor_comparativa_msm{msm_id}.html")
         tokens = {t for c in df_pre["camino_exacto"] for t in c.split(" -> ")}
         owners = obtener_owners_asn(sorted(tokens), not args.sin_api)
         datos = construir_datos_visor(msm_id, target_global, metadatos, df_pre, cortes_por_sonda,
-                                      niveles_df.get("troncal"), niveles_df.get("upstream"), df_ev, intervalo_s, args.min_horas_visor, owners, df_rtt, args.factor_rtt, args.ref_rtt)
+                                      niveles_df.get("troncal"), niveles_df.get("upstream"), df_ev, intervalo_s, args.min_horas_visor, owners, df_rtt, args.factor_rtt, args.ref_rtt, grupos_parp)
         generar_visor_html(datos, ruta_html)
         print(f" [OK] Visor HTML generado en: {ruta_html}\n")
 
@@ -1809,7 +2041,8 @@ def main():
     print("  * Una alterna que es el principal con un token IXP interior de más (mismos hops) se pliega al principal (IXP transparente).")
     print(f"  * Eventos: una sonda que hace el mismo cambio (mismo upstream N3) hasta {args.lag_eventos_ciclos} ciclos después se une al evento y se marca '(+N min)'.")
     print("  * RTT: mediana del destino por camino; se marcan los que superan --factor-rtt veces la referencia de las otras sondas (ver sección RTT).")
-    print("  * Los eventos de pocos ciclos (transitorios) no están en los bloques y no se muestran aquí.")
+    print("  * Los eventos de pocos ciclos (transitorios) no están en los bloques ni en los eventos; cuando coinciden en varias sondas")
+    print("    se listan como PARPADEOS CONJUNTOS (criterios: >= --min-sondas-parpadeo sondas, destino común N3 o recurrencia) y en comparativa_parpadeos_*.csv.")
 
 
 if __name__ == "__main__":
