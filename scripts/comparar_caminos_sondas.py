@@ -1197,8 +1197,8 @@ header h1{font-size:15px;margin:0;font-weight:600} header span{opacity:.75;font-
 #main{flex:none;height:1040px;display:flex;gap:8px;padding:8px}
 #center{flex:1;min-width:0}
 #right{width:600px;display:flex;flex-direction:column;gap:8px;min-height:0}
-#sum{flex:0 1 34%}
-#evp,#rttp{flex:1 1 0;min-height:170px}
+#sum{flex:0 1 28%}
+#evp,#rttp{flex:1 1 0;min-height:150px}
 .cols{display:grid;grid-template-columns:1fr 1fr;height:100%}
 .cols>div{overflow:auto;border-right:1px solid #e3e6eb;padding:4px}
 .cols>div:last-child{border-right:0}
@@ -1224,6 +1224,10 @@ svg text{font-family:inherit}
 .lg{display:flex;gap:5px;align-items:center;cursor:pointer;padding:0 4px;border-radius:4px}.lg:hover{background:#eef3ff}.lg.sel{background:#fff3c4;outline:1px solid #d9a400}
 .lg i{width:12px;height:12px;border-radius:3px;display:inline-block;flex:none}
 button{font:inherit;padding:1px 8px;border:1px solid #b8c0cc;border-radius:4px;background:#fff;cursor:pointer}button:hover{background:#eef3ff}
+#epp{flex:1.5 1 0;min-height:240px}
+.it .t.CAMBIO{background:#fde0d0}.it .t.SINALC{background:#fbd5d5}.it .t.MIXTO{background:#e6dcf5}
+.it .note{font-size:10px;color:#667;margin-top:2px}
+#epn{padding:4px 8px;font-size:11px;color:#455;background:#fffdf3;border-bottom:1px solid #eef0f3}
 #tip{position:fixed;pointer-events:none;background:#101826;color:#fff;padding:5px 8px;border-radius:5px;font-size:11px;max-width:460px;display:none;z-index:10;white-space:pre-wrap}
 </style></head><body>
 <header><h1>__TITULO__</h1><span id="sub"></span><span style="margin-left:auto">Horas en UTC · clic en un ítem de N2, N3, evento o camino para resaltar coincidencias; clic de nuevo para quitar</span></header>
@@ -1231,7 +1235,8 @@ button{font:inherit;padding:1px 8px;border:1px solid #b8c0cc;border-radius:4px;b
 <div id="main">
  <section id="center" class="panel" style="display:flex">
   <h2>Caminos completos por sonda (ASN origen incluido)
-   <span><label><input type="checkbox" id="zev"> zoom al evento</label>
+   <span><label title="Atenúa los tramos con rol PRINCIPAL y deja resaltados los alternos y los cortes"><input type="checkbox" id="sdv"> solo desvíos</label>
+   <label><input type="checkbox" id="zev"> zoom al evento</label>
    <button id="zin">+</button> <button id="zout">−</button> <button id="zall">ventana completa</button></span></h2>
   <div id="chartwrap">
    <div class="sub">Línea de tiempo de la medición · ventanas de coincidencia resaltadas</div>
@@ -1248,7 +1253,8 @@ button{font:inherit;padding:1px 8px;border:1px solid #b8c0cc;border-radius:4px;b
  <aside id="right">
   <section id="sum" class="panel"><h2>Resumen (horas acumuladas por camino y cantidad de sondas)</h2>
    <div class="body"><div class="cols"><div id="c2"><h3>Nivel 2 · troncal / IXP</h3></div><div id="c3"><h3>Nivel 3 · upstream (últimos 2 tokens)</h3></div></div></div></section>
-  <section id="evp" class="panel"><h2>Eventos simultáneos (≥ 2 sondas)</h2><div class="body" id="evs" style="padding:4px"></div></section>
+  <section id="epp" class="panel"><h2 id="eph">Episodios multisonda</h2><div id="epn"></div><div class="body" id="eps" style="padding:4px"></div></section>
+  <section id="evp" class="panel"><h2 title="Instante en que 2 o más sondas cambian de estado a la vez: de camino, o entre camino y sin alcance">Eventos simultáneos (≥ 2 sondas cambian en el mismo instante)</h2><div class="body" id="evs" style="padding:4px"></div></section>
   <section id="rttp" class="panel"><h2 id="rtth">Caminos con RTT elevado</h2><div class="body" id="rtts" style="padding:4px"></div></section>
  </aside>
 </div>
@@ -1262,7 +1268,7 @@ const fmtd = ms => new Date(ms).toISOString().slice(5,10);
 const short = p => p.replace(/ -> /g,'›').replace('IXP:','IXP·');
 const probes = D.sondas.map(s => s.id);
 const rowOf = Object.fromEntries(probes.map((p,i)=>[p,i]));
-let view = [D.tmin, D.tmax], sel = null;
+let view = [D.tmin, D.tmax], sel = null, soloDv = false;
 
 // colores por camino exacto (los más largos primero)
 const dur = {};
@@ -1343,6 +1349,62 @@ if(!D.eventos.length) evs.innerHTML='<div class="c">(no hay eventos con 2 o más
   else box.insertAdjacentHTML('beforeend', '<div class="c" style="margin-top:4px">RTT = mediana al destino en ciclos alcanzados; depende de la distancia de la sonda: es una marca para revisar. Clic = resaltar el camino.</div>');
 })();
 
+$('#sdv').onchange = e => { soloDv = e.target.checked; render(); };
+
+// ---- episodios multisonda: intervalos en que >= 2 sondas están a la vez fuera de su camino principal (desvío o corte).
+// Un EPISODIO es un intervalo; un EVENTO (E#) es un instante de cambio dentro de él.
+const TOLE = D.intervalo_s*2000;   // 2 ciclos: une tramos contiguos de una misma sonda y episodios separados por menos que eso
+const fdt = ms => fmt(ms).slice(5), fh = h => (Math.round(h*100)/100).toString().replace('.',',');
+function excursiones(s){   // tramos seguidos fuera del principal (alternos + cortes) de una sonda
+  const it = [...s.bloques.filter(b=>b.rol!=='PRINCIPAL').map(b=>({t0:b.t0,t1:b.t1,k:'dv',est:/^ALTERNA_EST/.test(b.rol)})),
+              ...s.cortes.map(c=>({t0:c.t0,t1:c.t1+D.intervalo_s*1000,k:'ct',tipo:c.tipo}))].sort((a,b)=>a.t0-b.t0);
+  const out=[]; it.forEach(x=>{ const l=out[out.length-1]; if(l && x.t0<=l.t1+TOLE){ l.t1=Math.max(l.t1,x.t1); l.parts.push(x); } else out.push({t0:x.t0,t1:x.t1,parts:[x]}); });
+  return out;
+}
+const EP = (() => {
+  const ex = D.sondas.map(s=>({id:s.id, ex:excursiones(s)})), pts=[];
+  ex.forEach(e=>e.ex.forEach(x=>{ pts.push([x.t0,1],[x.t1,-1]); }));
+  pts.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+  let c=0, a=null, segs=[];
+  pts.forEach(([t,d])=>{ const antes=c; c+=d; if(antes<2 && c>=2) a=t; else if(antes>=2 && c<2){ segs.push([a,t]); a=null; } });
+  const mg=[]; segs.forEach(g=>{ const l=mg[mg.length-1]; if(l && g[0]-l[1]<=TOLE) l[1]=g[1]; else mg.push([...g]); });
+  return mg.filter(g=>g[1]-g[0]>=D.intervalo_s*1000).map(g=>{
+    const [t0,t1]=g, sondas=[];
+    ex.forEach(e=>e.ex.forEach(x=>{ if(x.t0<t1 && x.t1>t0){
+      const dentro=x.parts.filter(q=>q.t0<t1 && q.t1>t0), kinds=new Set(dentro.map(q=>q.k==='dv'?(q.est?'cambio estructural':'desvío'):q.tipo));
+      sondas.push({p:e.id, t0:x.t0, t1:x.t1, kinds:[...kinds], sigue:x.t1>t1+TOLE, antes:x.t0<t0-TOLE}); } }));
+    const kinds=new Set(sondas.flatMap(q=>q.kinds)), esDv=k=>k==='desvío'||k==='cambio estructural', hayDv=[...kinds].some(esDv), hayCt=[...kinds].some(k=>!esDv(k));
+    const tipo = hayDv&&hayCt? 'MIXTO' : hayDv? 'CAMBIO' : 'SINALC';
+    const evs = D.eventos.filter(e=>e.t>=t0-TOLE && e.t<=t1+TOLE && e.trans.some(q=>sondas.some(z=>z.p===q.p))).map(e=>e.id);
+    const sinc = sondas.filter(q=>Math.abs(q.t0-t0)<=TOLE).length >= 2;   // >= 2 sondas salen del principal a la vez (±2 ciclos)
+    return {t0, t1, h:(t1-t0)/3600e3, sondas, kinds:[...kinds], tipo, evs, sinc, p:sondas.map(q=>q.p)};
+  });
+})();
+{ let m=0, sv=0; EP.forEach(e=>{ e.id = e.sinc? 'M'+(++m) : 'S'+(++sv); }); }
+const TIPOEP = {CAMBIO:'CAMBIO DE CAMINO', SINALC:'SIN ALCANCE', MIXTO:'MIXTO'};
+let epAll = false;
+function buildEp(){
+  const box=$('#eps'), sin=EP.filter(e=>e.sinc), sol=EP.filter(e=>!e.sinc), c=k=>sin.filter(e=>e.tipo===k).length;
+  $('#eph').textContent = `Episodios multisonda: ${sin.length} sincrónicos (${c('CAMBIO')} cambio de camino · ${c('MIXTO')} mixtos · ${c('SINALC')} sin alcance) · ${sol.length} solapados`;
+  $('#epn').innerHTML = '<b>Episodio</b> = intervalo con ≥ 2 sondas fuera de su camino principal (desvío o corte); contiene eventos E# (instantes de cambio). '+
+    '<b>M#</b> sincrónico: ≥ 2 sondas salen a la vez (posible causa común). <b>S#</b> solapado: coinciden, pero una ya estaba fuera. '+
+    `<label style="white-space:nowrap"><input type="checkbox" id="epall"${epAll?' checked':''}> mostrar solapados (${sol.length})</label>`;
+  $('#epall').onchange = ev => { epAll = ev.target.checked; if(!epAll && sel && sel.type==='ep' && !EP[sel.i].sinc) sel=null; buildEp(); markRelated(); render(); };
+  box.innerHTML='';
+  EP.forEach((e,i)=>{
+    if(!e.sinc && !epAll) return;
+    const d=document.createElement('div'); d.className='it ev'+(sel&&sel.type==='ep'&&sel.i===i?' sel':''); d.dataset.k='ep:'+i;
+    d.innerHTML = `<div class="h"><span class="k">${e.id}</span><b>${fdt(e.t0)} → ${fdt(e.t1)}</b><span>${fh(e.h)} h · ${e.sondas.length} sondas</span><span class="t ${e.tipo}">${TIPOEP[e.tipo]}</span>${e.sinc?'':'<span class="t">solapado</span>'}</div>`+
+      `<div class="p c">${esc(e.kinds.join(', '))} · eventos: ${e.evs.length? e.evs.join(', ') : '—'}</div>`+
+      `<div class="d">${e.sondas.map(q=>`<div><b>${esc(q.p)}</b>: ${esc(q.kinds.join(' + '))} · ${q.antes?'desde '+fdt(q.t0)+' (ya estaba fuera)':fdt(q.t0)} → ${fdt(q.t1)}${q.sigue?' <b>(sigue fuera tras el episodio)</b>':''}</div>`).join('')}</div>`;
+    d.onclick=()=>select({type:'ep', i});
+    box.appendChild(d);
+  });
+  if(!box.children.length) box.innerHTML='<div class="c">(no hay episodios sincrónicos)</div>';
+}
+buildEp();
+const cutOp = (s,c) => { if(!(sel&&sel.type==='ep')) return ''; const e=EP[sel.i]; return (e.p.includes(s.id) && c.t0<e.t1 && c.t1>e.t0)? '' : ' opacity=".2"'; };
+
 // ---- leyenda de caminos exactos
 paths.forEach(p => {
   const d = document.createElement('div'); d.className='lg'; d.dataset.k='path:'+p;
@@ -1358,6 +1420,7 @@ function select(s){
     const k = sel.type==='path' ? 'path:'+sel.p : sel.type+':'+sel.i;
     document.querySelectorAll('[data-k]').forEach(x => { if(x.dataset.k===k) { x.classList.add('sel'); x.scrollIntoView({block:'nearest'}); } });
     if(sel.type==='ev' && $('#zev').checked){ const e=D.eventos[sel.i]; setView(e.t-36*3600e3, e.t+36*3600e3); }
+    if(sel.type==='ep' && $('#zev').checked){ const e=EP[sel.i], m=(e.t0+e.t1)/2, hw=Math.max(24*3600e3,(e.t1-e.t0)*.75); setView(m-hw, m+hw); }
   }
   markRelated();
   render();
@@ -1369,7 +1432,9 @@ function markRelated(){
   if(!sel) return;
   if(sel.type==='n2'||sel.type==='n3'){ const L=D[sel.type], g=L.resumen[sel.i];
     D.eventos.forEach((e,i)=>{ if(g.idx.some(k=>related(L.ventanas[k],e))) document.querySelector(`[data-k="ev:${i}"]`).classList.add('rel'); }); }
+  else if(sel.type==='ep'){ const e=EP[sel.i]; e.evs.forEach(id=>{ const i=D.eventos.findIndex(x=>x.id===id); if(i>=0) document.querySelector(`[data-k="ev:${i}"]`).classList.add('rel'); }); }
   else if(sel.type==='ev'){ const e=D.eventos[sel.i];
+    EP.forEach((g,i)=>{ if(g.evs.includes(e.id)) document.querySelector(`[data-k="ep:${i}"]`)?.classList.add('rel'); });
     ['n2','n3'].forEach(key=>D[key].resumen.forEach((g,i)=>{ if(g.idx.some(k=>related(D[key].ventanas[k],e))) document.querySelector(`[data-k="${key}:${i}"]`).classList.add('rel'); })); }
 }
 
@@ -1479,6 +1544,7 @@ function renderTimeline(W){
   if(sel && (sel.type==='n2'||sel.type==='n3')){ const L=D[sel.type], g=L.resumen[sel.i]; ivs=g.idx.map(i=>{const w=L.ventanas[i]; return [w.t0,w.t1,`${fmt(w.t0)} → ${fmt(w.t1)} (${w.h.toFixed(1)} h) [${w.p.join(', ')}]`];}); }
   else if(sel && sel.type==='path'){ D.sondas.forEach(s=>s.bloques.forEach(bk=>{ if(bk.ex===sel.p) ivs.push([bk.t0,bk.t1,`${s.id}: ${fmt(bk.t0)} → ${fmt(bk.t1)}`]); })); }
   else if(sel && sel.type==='ev'){ evT=D.eventos[sel.i]; }
+  else if(sel && sel.type==='ep'){ const e=EP[sel.i]; ivs=[[e.t0,e.t1,`${e.id}: ${fmt(e.t0)} → ${fmt(e.t1)} (${e.h.toFixed(1)} h) [${e.p.join(', ')}]`]]; }
   ivs.forEach(([t0,t1,tx])=>{ const x0=X(t0), x1=X(t1); o+=`<rect x="${x0}" y="${BY}" width="${Math.max(x1-x0,2)}" height="${BH}" fill="#f59e0b" stroke="#b45309" stroke-width=".8"><title>${esc(tx)}</title></rect>`; });
   if(evT){ const xx=X(evT.t); o+=`<line x1="${xx}" x2="${xx}" y1="${BY-12}" y2="${BY+BH+4}" stroke="#c0392b" stroke-width="2.4"/><text x="${Math.min(xx+4,b-120)}" y="${BY-14}" font-size="11" font-weight="700" fill="#c0392b">${esc(evT.id)} ${fmt(evT.t)}</text>`; }
   // eventos conocidos (marcas tenues) y tramo visible
@@ -1500,12 +1566,13 @@ function render(){
   let t=Math.ceil(view[0]/st)*st;
   for(; t<=view[1]; t+=st){ const xx=x(t); o+=`<line x1="${xx}" x2="${xx}" y1="${TM-4}" y2="${H-6}" stroke="#e6e9ee"/><text x="${xx+3}" y="${TM-10}" font-size="10" fill="#667">${st<86400e3? fmt(t).slice(5):fmtd(t)}</text>`; }
   // selección -> intervalos brillantes por sonda
-  let bright=null, bands=[], dimAll=false, evSel=null;
+  let bright=null, bands=[], dimAll=false, evSel=null, epSel=null;
   if(sel && (sel.type==='n2'||sel.type==='n3')){
     const L=D[sel.type], g=L.resumen[sel.i]; bright={}; dimAll=true;
     g.idx.forEach(i=>{ const w=L.ventanas[i]; bands.push(w); w.p.forEach(p=>(bright[p] ||= []).push([w.t0,w.t1])); });
   } else if(sel && sel.type==='path'){ dimAll=true; }
   else if(sel && sel.type==='ev'){ evSel=D.eventos[sel.i]; dimAll=true; }
+  else if(sel && sel.type==='ep'){ epSel=EP[sel.i]; dimAll=true; bands.push({t0:epSel.t0,t1:epSel.t1}); }
   const dimOp=.2;
   const tips=[];
   const tipIdx=s=>{tips.push(s); return tips.length-1;};
@@ -1515,15 +1582,19 @@ function render(){
     o+=`<rect x="${LM}" y="${yy}" width="${W-LM-RM}" height="${RH}" fill="#f3f4f6" stroke="#e1e4e9"/>`;
     s.bloques.forEach(b=>{
       if(!inV(b.t0,b.t1)) return;
-      const a=x(cl(b.t0)), bb=x(cl(b.t1)), w=Math.max(bb-a,.8);
+      const a=x(cl(b.t0)), bb=x(cl(b.t1)), w=Math.max(bb-a, (soloDv&&b.rol!=='PRINCIPAL')?3:.8);
       let op=1, extra='';
+      if(soloDv && b.rol==='PRINCIPAL') op=.07;
       if(dimAll){
         op=dimOp;
         if(sel.type==='path' && b.ex===sel.p) op=1;
+        if(epSel && epSel.p.includes(s.id) && b.rol!=='PRINCIPAL' && b.t1>epSel.t0 && b.t0<epSel.t1) op=1;
         if(evSel){ const near=(tt)=>Math.abs(tt-evSel.t)<=300e3; const tr=evSel.trans.find(q=>q.p===s.id);
           if(tr && (near(b.t0)||near(b.t1))) { op=1; extra=near(b.t0)?' stroke="#000" stroke-width="2"':' stroke="#000" stroke-width="2" stroke-dasharray="4 3"'; }
           else if(b.t0<=evSel.t && b.t1>evSel.t && !tr) op=.6; }
+        if(soloDv && b.rol==='PRINCIPAL') op=Math.min(op,.07);
       }
+      if(soloDv && b.rol!=='PRINCIPAL') extra+=' stroke="#111" stroke-width="1.2"';
       const ti=tipIdx(`Sonda ${s.id} · ${b.rol}\n${fmt(b.t0)} → ${fmt(b.t1)} UTC (${((b.t1-b.t0)/3600e3).toFixed(1)} h, ${b.ciclos} ciclos)\nCamino: ${b.ex}\nN2: ${b.n2}\nN3: ${b.n3}\nhops ${b.hops} · ciegos ${(b.ciegos*100).toFixed(0)}%${b.rtt!=null?`\nRTT mediano ${b.rtt} ms`+(b.rttx?` · ⚠ ${b.rttx}x la referencia`:''):''}`);
       o+=`<rect data-t="${ti}" x="${a}" y="${yy+2}" width="${w}" height="${RH-4}" fill="${color[b.ex]}" fill-opacity="${op}"${extra} rx="2"/>`;
       if(b.rttx) o+=`<rect x="${a}" y="${yy+RH-8}" width="${w}" height="5" fill="#dc2626" fill-opacity="${Math.max(op,.5)}" pointer-events="none"/>`;
@@ -1540,7 +1611,7 @@ function render(){
     // cortes
     s.cortes.forEach(c=>{ if(!inV(c.t0,c.t1)) return; const a=x(cl(c.t0)), bb=x(cl(c.t1));
       const ti=tipIdx(`Sonda ${s.id} · SIN ALCANCE (${c.tipo})\n${fmt(c.t0)} → ${fmt(c.t1)} UTC · ${c.ciclos} ciclos · hasta ${c.saltos} hops`);
-      o+=`<rect data-t="${ti}" x="${a}" y="${yy+2}" width="${Math.max(bb-a,2)}" height="${RH-4}" fill="url(#${c.tipo==='LOCAL'?'hL':'hR'})" stroke="${c.tipo==='LOCAL'?'#7b8794':'#d62728'}" stroke-width="1"/>`; });
+      o+=`<rect data-t="${ti}" x="${a}" y="${yy+2}" width="${Math.max(bb-a,2)}" height="${RH-4}" fill="url(#${c.tipo==='LOCAL'?'hL':'hR'})" stroke="${c.tipo==='LOCAL'?'#7b8794':'#d62728'}" stroke-width="1"${cutOp(s,c)}/>`; });
   });
   // bandas de ventanas
   bands.forEach(w=>{ if(!inV(w.t0,w.t1)) return; const a=x(cl(w.t0)), bb=x(cl(w.t1));
@@ -1551,6 +1622,7 @@ function render(){
     evSel.trans.forEach(q=>{ const r=rowOf[q.p]; if(r===undefined) return; o+=`<circle cx="${xx}" cy="${y(r)+RH/2}" r="6" fill="#fff" stroke="#c0392b" stroke-width="2.5" pointer-events="none"/>`; });
     evSel.sin.forEach(q=>{ const r=rowOf[q[0]]; if(r===undefined) return; o+=`<circle cx="${xx}" cy="${y(r)+RH/2}" r="4" fill="none" stroke="#889" stroke-width="1.5" pointer-events="none"/>`; });
   }
+  if(soloDv) o+=`<text x="${LM}" y="11" font-size="11" font-weight="700" fill="#7a4a00">solo desvíos: tramos principales atenuados · alternos con borde negro (mín. 3 px) · cortes rayados</text>`;
   svg.innerHTML=o; svg._tips=tips;
   renderTimeline(W);
   renderGraph(W);
